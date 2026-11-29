@@ -122,17 +122,18 @@ Everything that changes what the agent experiences lives in `config.yml` at the 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `reminder_tokens` | integer or null | `null` (off) | Deliver everything that applies again this many context tokens after it was last shown: pinned memories in full, the others as their description |
-| `pinned_interrupt_execution` | bool | `true` | Hold a tool call when a pinned memory is due and unseen, so that the memory is delivered before the call runs |
-| `interrupt_exempt_tools` | list of strings | `[]` | Tool names never held, by exact match on the tool name |
-| `trigger_exempt_tools` | list of strings | `[]` | Tool names whose inputs and results are never matched against triggers, by exact match on the tool name; the store's own MCP tools are never matched whatever this says |
-| `subagents_inherit_scopes` | bool | `true` | A subagent starts with its parent's active scopes |
+| `interrupt_on` | enum (`never`, `new_only`, `new_and_changed`) | `new_only` | Hold a tool call before execution when eligible pinned memories arrive: `never` disables holding, `new_only` holds only for unseen pinned memories, `new_and_changed` also holds for edits to already-seen pinned memories |
+| `interrupt_on_session_memories` | bool | `false` | Allow pinned memories in a `session:` scope to hold a tool call; off, session-scoped pinned memories are delivered without interrupting execution |
+| `interrupt_exempt_tools` | list of strings | `[]` | Tool names never held, by exact match on the tool name; Claude Code's `StructuredOutput` and `SubagentHandback` control tools are never held whatever this says |
+| `trigger_exempt_tools` | list of strings | `[]` | Tool names whose inputs and results are never matched against triggers, by exact match on the tool name; the store's own MCP tools and harness control tools are never matched whatever this says |
+| `subagents_inherit_scopes` | enum (`none`, `session_only`, `all`) | `all` | Which scopes a subagent starts with from its parent: `none` starts with only `global` and `machine:<name>`, `session_only` also includes `session:<machine>/<id>`, and `all` copies every active scope of the parent |
 | `deliver_descriptions` | bool | `true` | Deliver the description of each memory that applies and is not pinned, so the agent knows it exists and can ask for the full text; `false` delivers nothing about those memories, the agent has to list them itself |
 | `tool_result_match_limit` | integer | `262144` | Bytes of a tool result matched against triggers |
 | `answer_file_threshold` | integer or null | `10000` | Characters of a hook answer above which Claude Code saves it to a file and shows the model a preview; an answer past this opens with a notice to read the file; `null` sends no notice |
 | `announce_empty_scopes` | bool | `false` | Name a scope in the rendered context when it becomes active but delivers nothing; off, nothing is said about it |
 | `characters_per_token` | number | `3.5` | Characters of delivered text per token, for every token figure the server reports; 3.5 is Anthropic's published figure for Claude |
 
-An unknown key, or a value of the wrong type, is a validation error: `forgetmenot check` reports it and a write is refused. The settings are part of the store, so a branch may change them and land like any other change.
+`config.yml` also carries a server-owned `format_version` integer used by store migrations (`forgetmenot migrate --store PATH`, also applied automatically on startup). An unknown key, or a value of the wrong type, is a validation error: `forgetmenot check` reports it and a write is refused. The settings are part of the store, so a branch may change them and land like any other change.
 
 ## Interfaces
 

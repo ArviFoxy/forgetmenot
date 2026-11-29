@@ -23,8 +23,16 @@ const ALPHA: &str = "alpha";
 /// scopes are the ones it asked for.
 const NEUTRAL: &str = "/home/dev/notes";
 
-/// The three scopes every context is in by construction: the store's `global`,
-/// the machine's, and the session's own.
+/// The two base scopes every context (main or subagent) starts with: `global`
+/// and `machine:<machine>`.
+fn base_scopes_set(machine: &str) -> std::collections::BTreeSet<String> {
+    ["global".to_string(), format!("machine:{machine}")]
+        .into_iter()
+        .collect()
+}
+
+/// The three scopes a main session (and a `session_only` subagent) starts with:
+/// the store's `global`, the machine's, and the session's own.
 fn implicit_scopes(machine: &str, session_id: &str) -> std::collections::BTreeSet<String> {
     [
         "global".to_string(),
@@ -81,51 +89,87 @@ fn a_subagent_inherits_the_parents_scopes_and_not_its_record() {
     );
 }
 
-/// Detects a store setting that reaches the operations layer but not the place a
-/// subagent's context is created: a session that asked for children to start
-/// clean would go on handing them everything it had turned on.
-///
-/// With `subagents_inherit_scopes` off the child starts from the three scopes
-/// every context has by construction, so the parent's `widgets` is not among
-/// them and `widget-naming` is not due. What is in those three is still due:
-/// `bench-power` is in `global`, and the session notes are in the session scope
-/// the child shares with its parent, so they arrive as an index line. The scopes
-/// are the assertion that pins this; the deliveries only show it from the
-/// model's side.
+/// Detects `subagents_inherit_scopes` failing to separate `none` (only global
+/// and machine), `session_only` (also the session scope), and `all` (all
+/// parent active scopes).
 #[test]
-fn a_subagent_starts_from_the_implicit_scopes_when_the_store_says_so() {
-    let world = World::new()
+fn a_subagent_starts_with_the_scopes_selected_by_subagents_inherit_scopes() {
+    // `none`: only `global` and `machine:<name>`; neither `widgets` nor the
+    // session scope is active.
+    let none_world = World::new()
         .store(Store::example())
         .settings(|settings| {
-            settings.subagents_inherit_scopes(false);
+            settings.subagents_inherit_scopes("none");
         })
         .build();
-    let session = world.claude(ALPHA).session();
-
-    session.start_in(NEUTRAL);
-    session
+    let none_session = none_world.claude(ALPHA).session_named("session-1");
+    none_session.start_in(NEUTRAL);
+    none_session
         .prompt("rename the widget brackets")
         .assert(|answer| assert!(answer.delivers_full("widget-naming")));
 
-    let child = session.subagent("general-purpose", "list the files");
-
+    let none_child = none_session.subagent("general-purpose", "list the files");
     assert!(
-        child.start_answer().delivers_full("bench-power"),
-        "the global rule is in a scope every context has, so it is due to the child"
+        none_child.start_answer().delivers_full("bench-power"),
+        "the global rule is in a base scope, so it is due to the child"
     );
     assert!(
-        !child.start_answer().delivers_full("widget-naming"),
-        "the store asked for children to start clean, so the parent's widgets is not on here"
+        !none_child.start_answer().delivers_full("widget-naming"),
+        "with none, the parent's widgets scope is not inherited"
+    );
+    assert!(
+        !none_child
+            .start_answer()
+            .delivers_index("sessions/alpha/session-1/notes"),
+        "with none, the session scope is not inherited either"
     );
     assert_eq!(
-        child.active_scopes(),
-        implicit_scopes(ALPHA, session.session_id()),
-        "a child that starts clean works in the three scopes every context has"
+        none_child.active_scopes(),
+        base_scopes_set(ALPHA),
+        "with none, a child starts with only global and machine scopes"
     );
     assert!(
-        session.active_scopes().contains("widgets"),
-        "what the child starts with says nothing about the parent, got {:?}",
-        session.active_scopes()
+        none_session.active_scopes().contains("widgets"),
+        "what the child starts with says nothing about the parent"
+    );
+
+    // `session_only`: `global`, `machine:<name>`, and `session:<machine>/<id>`,
+    // but not the parent's `widgets` scope.
+    let session_only_world = World::new()
+        .store(Store::example())
+        .settings(|settings| {
+            settings.subagents_inherit_scopes("session_only");
+        })
+        .build();
+    let session_only_parent = session_only_world.claude(ALPHA).session_named("session-1");
+    session_only_parent.start_in(NEUTRAL);
+    session_only_parent
+        .prompt("rename the widget brackets")
+        .assert(|answer| assert!(answer.delivers_full("widget-naming")));
+
+    let session_only_child = session_only_parent.subagent("general-purpose", "list the files");
+    assert!(
+        session_only_child
+            .start_answer()
+            .delivers_full("bench-power"),
+        "the global rule is due"
+    );
+    assert!(
+        session_only_child
+            .start_answer()
+            .delivers_index("sessions/alpha/session-1/notes"),
+        "with session_only, the session scope IS inherited"
+    );
+    assert!(
+        !session_only_child
+            .start_answer()
+            .delivers_full("widget-naming"),
+        "with session_only, the parent's widgets scope is not inherited"
+    );
+    assert_eq!(
+        session_only_child.active_scopes(),
+        implicit_scopes(ALPHA, session_only_parent.session_id()),
+        "with session_only, a child works in global, machine, and session scopes"
     );
 }
 
@@ -355,28 +399,36 @@ fn two_subagents_keep_separate_records() {
         .tool("Grep", json!({ "pattern": "pub fn" }))
         .assert(|answer| {
             assert!(
-                answer.held(),
-                "the first child holds the old version, so the change stops its call"
+                answer.allowed(),
+                "under default interrupt_on=new_only, an edit to an already-seen memory delivers inline"
             );
             assert!(
                 answer.delivers_full("bench-power"),
-                "the stopped call carries the version the store now holds"
+                "the first child receives the version the store now holds"
             );
-        });
+        })
+        .run();
 
-    let held = session
+    session
         .tool("Read", read("/home/dev/notes/README.md"))
         .assert(|answer| {
             assert!(
-                answer.held(),
+                answer.allowed(),
+                "under default interrupt_on=new_only, the parent also receives the edit inline"
+            );
+            assert!(
+                answer.delivers_full("bench-power"),
                 "neither child's delivery is the parent's, so the parent meets the change too"
             );
-            assert!(answer.delivers_full("bench-power"));
-        });
-    held.reissue().assert(|answer| {
-        assert!(answer.allowed(), "the parent meets the change once");
-        assert!(answer.delivers_nothing());
-    });
+        })
+        .run();
+    session
+        .tool("Read", read("/home/dev/notes/README.md"))
+        .assert(|answer| {
+            assert!(answer.allowed(), "the parent meets the change once");
+            assert!(answer.delivers_nothing());
+        })
+        .run();
 }
 
 /// The context growth after which everything already delivered is delivered

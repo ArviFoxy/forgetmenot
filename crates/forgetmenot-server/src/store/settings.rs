@@ -16,6 +16,10 @@
 use serde_json::Value as Json;
 use yaml_serde::{Mapping, Value as Yaml};
 
+use crate::context::Needs;
+use crate::store::catalog::Catalog;
+use crate::store::{MemoryId, ScopeId};
+
 /// The settings file, at the root of the store.
 pub const SETTINGS_PATH: &str = "config.yml";
 
@@ -93,11 +97,85 @@ impl std::fmt::Display for SettingType {
     }
 }
 
+/// When a pinned memory arriving at a `PreToolUse` event holds the tool call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InterruptOn {
+    /// Never hold tool calls; deliver due pinned memories inline without
+    /// interrupting execution.
+    Never,
+    /// Hold tool calls only when a pinned memory is delivered for the first
+    /// time in this context (`needs.new`). Edits to already-seen pinned
+    /// memories are delivered inline without holding.
+    #[default]
+    NewOnly,
+    /// Hold tool calls both for newly arriving pinned memories (`needs.new`)
+    /// and for edits to already-seen pinned memories (`needs.changed`).
+    NewAndChanged,
+}
+
+impl InterruptOn {
+    pub const OPTIONS: &'static [&'static str] = &["never", "new_only", "new_and_changed"];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InterruptOn::Never => "never",
+            InterruptOn::NewOnly => "new_only",
+            InterruptOn::NewAndChanged => "new_and_changed",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "never" => Some(InterruptOn::Never),
+            "new_only" => Some(InterruptOn::NewOnly),
+            "new_and_changed" => Some(InterruptOn::NewAndChanged),
+            _ => None,
+        }
+    }
+}
+
+/// Which scopes a newly created subagent context inherits from its parent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SubagentInheritance {
+    /// Start with only `global` and `machine:<name>`; do not inherit the
+    /// session scope or any project scopes active on the parent.
+    None,
+    /// Start with `global`, `machine:<name>`, and the parent's
+    /// `session:<machine>/<session-id>` scope (when active), but no other
+    /// scopes active on the parent.
+    SessionOnly,
+    /// Start with a copy of all scopes active on the parent context.
+    #[default]
+    All,
+}
+
+impl SubagentInheritance {
+    pub const OPTIONS: &'static [&'static str] = &["none", "session_only", "all"];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SubagentInheritance::None => "none",
+            SubagentInheritance::SessionOnly => "session_only",
+            SubagentInheritance::All => "all",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "none" => Some(SubagentInheritance::None),
+            "session_only" => Some(SubagentInheritance::SessionOnly),
+            "all" => Some(SubagentInheritance::All),
+            _ => None,
+        }
+    }
+}
+
 /// One key of the settings file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingKey {
     ReminderTokens,
-    PinnedInterruptExecution,
+    InterruptOn,
+    InterruptOnSessionMemories,
     InterruptExemptTools,
     TriggerExemptTools,
     SubagentsInheritScopes,
@@ -109,9 +187,10 @@ pub enum SettingKey {
 }
 
 /// Every key the settings file may carry, in the order the schema lists them.
-pub const KEYS: [SettingKey; 10] = [
+pub const KEYS: [SettingKey; 11] = [
     SettingKey::ReminderTokens,
-    SettingKey::PinnedInterruptExecution,
+    SettingKey::InterruptOn,
+    SettingKey::InterruptOnSessionMemories,
     SettingKey::InterruptExemptTools,
     SettingKey::TriggerExemptTools,
     SettingKey::SubagentsInheritScopes,
@@ -127,7 +206,8 @@ impl SettingKey {
     pub fn as_str(self) -> &'static str {
         match self {
             SettingKey::ReminderTokens => "reminder_tokens",
-            SettingKey::PinnedInterruptExecution => "pinned_interrupt_execution",
+            SettingKey::InterruptOn => "interrupt_on",
+            SettingKey::InterruptOnSessionMemories => "interrupt_on_session_memories",
             SettingKey::InterruptExemptTools => "interrupt_exempt_tools",
             SettingKey::TriggerExemptTools => "trigger_exempt_tools",
             SettingKey::SubagentsInheritScopes => "subagents_inherit_scopes",
@@ -149,8 +229,9 @@ impl SettingKey {
             SettingKey::ReminderTokens | SettingKey::AnswerFileThreshold => {
                 SettingType::IntegerOrNull
             }
-            SettingKey::PinnedInterruptExecution
-            | SettingKey::SubagentsInheritScopes
+            SettingKey::InterruptOn => SettingType::Enum(InterruptOn::OPTIONS),
+            SettingKey::SubagentsInheritScopes => SettingType::Enum(SubagentInheritance::OPTIONS),
+            SettingKey::InterruptOnSessionMemories
             | SettingKey::DeliverDescriptions
             | SettingKey::AnnounceEmptyScopes => SettingType::Boolean,
             SettingKey::InterruptExemptTools | SettingKey::TriggerExemptTools => {
@@ -170,21 +251,27 @@ impl SettingKey {
                  memories in full and the others as their description; null turns reminders \
                  off"
             }
-            SettingKey::PinnedInterruptExecution => {
-                "Hold a tool call when a pinned memory is due and this context has not seen it, \
-                 so that the memory is delivered before the call runs"
+            SettingKey::InterruptOn => {
+                "When a pinned memory arriving at a tool call holds the call before execution: \
+                 never, new_only (only unseen pinned memories), or new_and_changed (both unseen \
+                 and edited pinned memories)"
+            }
+            SettingKey::InterruptOnSessionMemories => {
+                "Allow pinned memories belonging to a session scope to hold a tool call; off, \
+                 session-scoped pinned memories are delivered without interrupting execution"
             }
             SettingKey::InterruptExemptTools => {
                 "Tool names that are never held, matched against the tool name exactly"
             }
             SettingKey::TriggerExemptTools => {
                 "Tool names whose inputs and results are never matched against triggers, matched \
-                 against the tool name exactly; the store's own MCP tools are never matched \
-                 whatever this says"
+                 against the tool name exactly; the store's own MCP tools and harness control \
+                 tools are never matched whatever this says"
             }
             SettingKey::SubagentsInheritScopes => {
-                "A subagent starts with its parent's active scopes rather than the implicit ones \
-                 alone"
+                "Which scopes a subagent starts with from its parent: none (only global and \
+                 machine), session_only (also the session scope), or all (every active scope \
+                 of the parent)"
             }
             SettingKey::DeliverDescriptions => {
                 "Deliver the description of each memory that applies and is not pinned, so the \
@@ -226,15 +313,17 @@ pub struct Settings {
     /// Context growth after which anything already delivered is delivered
     /// again, each in the form it was delivered in; `None` turns reminders off.
     pub reminder_tokens: Option<u64>,
-    /// Whether a tool call is held when a pinned memory is due and unseen.
-    pub pinned_interrupt_execution: bool,
+    /// Which pinned arrivals hold a tool call before execution.
+    pub interrupt_on: InterruptOn,
+    /// Whether pinned memories in a session scope may hold a tool call.
+    pub interrupt_on_session_memories: bool,
     /// Tool names that are never held, by exact match on the tool name.
     pub interrupt_exempt_tools: Vec<String>,
     /// Tool names whose inputs and results are kept away from the triggers, by
     /// exact match on the tool name.
     pub trigger_exempt_tools: Vec<String>,
-    /// Whether a subagent starts with its parent's active scopes.
-    pub subagents_inherit_scopes: bool,
+    /// Which scopes a subagent inherits from its parent.
+    pub subagents_inherit_scopes: SubagentInheritance,
     /// Whether the descriptions of memories that are not pinned are delivered.
     pub deliver_descriptions: bool,
     /// Bytes of a tool result matched against triggers.
@@ -255,10 +344,11 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             reminder_tokens: None,
-            pinned_interrupt_execution: true,
+            interrupt_on: InterruptOn::NewOnly,
+            interrupt_on_session_memories: false,
             interrupt_exempt_tools: Vec::new(),
             trigger_exempt_tools: Vec::new(),
-            subagents_inherit_scopes: true,
+            subagents_inherit_scopes: SubagentInheritance::All,
             deliver_descriptions: true,
             tool_result_match_limit: DEFAULT_TOOL_RESULT_MATCH_LIMIT,
             answer_file_threshold: Some(DEFAULT_ANSWER_FILE_THRESHOLD),
@@ -276,10 +366,15 @@ impl Settings {
                 Some(tokens) => Json::from(tokens),
                 None => Json::Null,
             },
-            SettingKey::PinnedInterruptExecution => Json::from(self.pinned_interrupt_execution),
+            SettingKey::InterruptOn => Json::from(self.interrupt_on.as_str()),
+            SettingKey::InterruptOnSessionMemories => {
+                Json::from(self.interrupt_on_session_memories)
+            }
             SettingKey::InterruptExemptTools => Json::from(self.interrupt_exempt_tools.clone()),
             SettingKey::TriggerExemptTools => Json::from(self.trigger_exempt_tools.clone()),
-            SettingKey::SubagentsInheritScopes => Json::from(self.subagents_inherit_scopes),
+            SettingKey::SubagentsInheritScopes => {
+                Json::from(self.subagents_inherit_scopes.as_str())
+            }
             SettingKey::DeliverDescriptions => Json::from(self.deliver_descriptions),
             SettingKey::ToolResultMatchLimit => Json::from(self.tool_result_match_limit),
             SettingKey::AnswerFileThreshold => match self.answer_file_threshold {
@@ -314,8 +409,12 @@ impl Settings {
                     _ => Some(value.as_u64().ok_or_else(mismatch)?),
                 };
             }
-            SettingKey::PinnedInterruptExecution => {
-                self.pinned_interrupt_execution = value.as_bool().ok_or_else(mismatch)?;
+            SettingKey::InterruptOn => {
+                let text = value.as_str().ok_or_else(mismatch)?;
+                self.interrupt_on = InterruptOn::parse(text).ok_or_else(mismatch)?;
+            }
+            SettingKey::InterruptOnSessionMemories => {
+                self.interrupt_on_session_memories = value.as_bool().ok_or_else(mismatch)?;
             }
             SettingKey::InterruptExemptTools => {
                 self.interrupt_exempt_tools = strings(value).ok_or_else(mismatch)?;
@@ -324,7 +423,9 @@ impl Settings {
                 self.trigger_exempt_tools = strings(value).ok_or_else(mismatch)?;
             }
             SettingKey::SubagentsInheritScopes => {
-                self.subagents_inherit_scopes = value.as_bool().ok_or_else(mismatch)?;
+                let text = value.as_str().ok_or_else(mismatch)?;
+                self.subagents_inherit_scopes =
+                    SubagentInheritance::parse(text).ok_or_else(mismatch)?;
             }
             SettingKey::DeliverDescriptions => {
                 self.deliver_descriptions = value.as_bool().ok_or_else(mismatch)?;
@@ -352,18 +453,49 @@ impl Settings {
         Ok(())
     }
 
-    /// Whether a tool call may be held for a pinned memory: the interrupt has
-    /// to be on and the tool must not be one the store exempts. A call that
-    /// names no tool is not a tool call and is never held.
-    pub fn interrupts(&self, tool_name: Option<&str>) -> bool {
+    /// Whether `tool_name` is listed as exempt from interruption, by exact
+    /// match.
+    pub fn is_interrupt_exempt(&self, tool_name: &str) -> bool {
+        self.interrupt_exempt_tools
+            .iter()
+            .any(|exempt| exempt == tool_name)
+    }
+
+    /// The pinned memories in `needs` that should hold a call to `tool_name`
+    /// under these settings, paired with their scope and sorted
+    /// deterministically.
+    ///
+    /// Returns empty when `tool_name` is `None`, when `tool_name` is listed in
+    /// `interrupt_exempt_tools`, or when `interrupt_on == InterruptOn::Never`.
+    pub fn interrupt_triggers(
+        &self,
+        tool_name: Option<&str>,
+        needs: &Needs,
+        catalog: &Catalog,
+    ) -> Vec<(ScopeId, MemoryId)> {
         let Some(tool_name) = tool_name else {
-            return false;
+            return Vec::new();
         };
-        self.pinned_interrupt_execution
-            && !self
-                .interrupt_exempt_tools
-                .iter()
-                .any(|exempt| exempt == tool_name)
+        if self.interrupt_on == InterruptOn::Never || self.is_interrupt_exempt(tool_name) {
+            return Vec::new();
+        }
+        let include_changed = self.interrupt_on == InterruptOn::NewAndChanged;
+        let changed = include_changed
+            .then_some(needs.changed.as_slice())
+            .into_iter()
+            .flatten();
+        let mut triggers: Vec<(ScopeId, MemoryId)> = needs
+            .new
+            .iter()
+            .chain(changed)
+            .filter_map(|id| catalog.memory(id))
+            .filter(|memory| memory.pinned())
+            .filter(|memory| self.interrupt_on_session_memories || !memory.scope().is_session())
+            .map(|memory| (memory.scope().clone(), memory.id.clone()))
+            .collect();
+        triggers.sort();
+        triggers.dedup();
+        triggers
     }
 
     /// The tool result cap as a byte count. A limit past what this machine can
@@ -606,8 +738,8 @@ mod tests {
             vec!["Read".to_string(), "Glob".to_string()]
         );
         assert_eq!(
-            file.settings.pinned_interrupt_execution,
-            Settings::default().pinned_interrupt_execution,
+            file.settings.interrupt_on,
+            Settings::default().interrupt_on,
             "a key the file does not carry must keep its default"
         );
     }
@@ -640,8 +772,8 @@ mod tests {
     }
 
     /// Detects a value of the wrong type being coerced instead of refused: a
-    /// negative or textual token count is not a token count, and a bool written
-    /// as a string is not a bool.
+    /// negative or textual token count is not a token count, and an unknown
+    /// enum variant or boolean where an enum is expected is rejected.
     #[test]
     fn a_value_of_the_wrong_type_is_a_problem_naming_the_type_the_key_takes() {
         for (text, key, expected) in [
@@ -651,9 +783,24 @@ mod tests {
                 SettingType::IntegerOrNull,
             ),
             (
-                "pinned_interrupt_execution: 'no'\n",
-                "pinned_interrupt_execution",
+                "interrupt_on: always\n",
+                "interrupt_on",
+                SettingType::Enum(InterruptOn::OPTIONS),
+            ),
+            (
+                "interrupt_on: true\n",
+                "interrupt_on",
+                SettingType::Enum(InterruptOn::OPTIONS),
+            ),
+            (
+                "interrupt_on_session_memories: 'no'\n",
+                "interrupt_on_session_memories",
                 SettingType::Boolean,
+            ),
+            (
+                "subagents_inherit_scopes: true\n",
+                "subagents_inherit_scopes",
+                SettingType::Enum(SubagentInheritance::OPTIONS),
             ),
             (
                 "interrupt_exempt_tools: Read\n",
@@ -711,8 +858,8 @@ mod tests {
             parse(b"reminder_tokens: 1000\ndeliver_descriptions: false\n").expect("it parses");
         let mut entries = file.entries.clone();
         entries.insert(
-            Yaml::String("pinned_interrupt_execution".to_string()),
-            yaml_of_json(&Json::from(false)),
+            Yaml::String("interrupt_on".to_string()),
+            yaml_of_json(&Json::from("never")),
         );
 
         let text = render(&entries).expect("the entries render");
@@ -721,7 +868,7 @@ mod tests {
         assert_eq!(problems, Vec::new(), "the rendered file must be valid");
         assert_eq!(written.settings.reminder_tokens, Some(1_000));
         assert!(!written.settings.deliver_descriptions);
-        assert!(!written.settings.pinned_interrupt_execution);
+        assert_eq!(written.settings.interrupt_on, InterruptOn::Never);
     }
 
     /// Detects a fractional divisor truncated to a whole number, or refused for
@@ -757,11 +904,10 @@ mod tests {
             interrupt_exempt_tools: vec!["Read".to_string()],
             ..Settings::default()
         };
-        assert!(!settings.interrupts(Some("Read")));
-        assert!(settings.interrupts(Some("ReadFile")));
-        assert!(settings.interrupts(Some("read")));
-        assert!(settings.interrupts(Some("Bash")));
-        assert!(!settings.interrupts(None));
+        assert!(settings.is_interrupt_exempt("Read"));
+        assert!(!settings.is_interrupt_exempt("ReadFile"));
+        assert!(!settings.is_interrupt_exempt("read"));
+        assert!(!settings.is_interrupt_exempt("Bash"));
     }
 
     /// Detects `format_version` being flagged as an unknown setting or failing

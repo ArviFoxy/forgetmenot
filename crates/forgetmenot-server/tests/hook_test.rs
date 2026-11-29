@@ -281,7 +281,7 @@ fn a_body_that_is_not_a_hook_request_is_rejected() {
 #[test]
 fn a_setting_the_stores_config_file_carries_is_what_the_endpoint_answers_by() {
     let server = TestServer::start(
-        example_store_with_settings("pinned_interrupt_execution: false\n"),
+        example_store_with_settings("format_version: 1\ninterrupt_on: never\n"),
         |_| {},
     );
 

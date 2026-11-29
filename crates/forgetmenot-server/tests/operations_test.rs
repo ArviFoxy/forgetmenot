@@ -1752,7 +1752,7 @@ fn settings_set_refuses_format_version_and_preserves_it_on_other_writes() {
     let mut files = example_store_without_settings();
     files.push((
         "config.yml".to_string(),
-        Some(b"format_version: 0\nreminder_tokens: 10000\n".to_vec()),
+        Some(b"format_version: 1\nreminder_tokens: 10000\n".to_vec()),
     ));
     let server = TestServer::start(files, |_| {});
     let state = server.state();
@@ -1784,7 +1784,7 @@ fn settings_set_refuses_format_version_and_preserves_it_on_other_writes() {
         catalog
             .settings_entries()
             .get(yaml_serde::Value::String("format_version".to_string())),
-        Some(&yaml_serde::Value::Number(0u64.into())),
+        Some(&yaml_serde::Value::Number(1u64.into())),
         "format_version in config.yml must be preserved across other settings writes"
     );
 }

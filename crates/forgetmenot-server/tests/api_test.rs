@@ -581,10 +581,11 @@ fn the_settings_of_a_store_without_a_file_are_the_defaults_and_the_schema_descri
         answer["settings"],
         json!({
             "reminder_tokens": null,
-            "pinned_interrupt_execution": true,
+            "interrupt_on": "new_only",
+            "interrupt_on_session_memories": false,
             "interrupt_exempt_tools": [],
             "trigger_exempt_tools": [],
-            "subagents_inherit_scopes": true,
+            "subagents_inherit_scopes": "all",
             "deliver_descriptions": true,
             "tool_result_match_limit": 262_144,
             "answer_file_threshold": 10_000,
@@ -592,6 +593,25 @@ fn the_settings_of_a_store_without_a_file_are_the_defaults_and_the_schema_descri
             "characters_per_token": 3.5,
         }),
         "the defaults must be the documented ones, got {answer}"
+    );
+    let schema = answer["schema"].as_array().expect("the schema is a list");
+    let interrupt_row = schema
+        .iter()
+        .find(|row| row["key"] == json!("interrupt_on"))
+        .expect("interrupt_on is in schema");
+    assert_eq!(interrupt_row["type"], json!("enum"));
+    assert_eq!(
+        interrupt_row["options"],
+        json!(["never", "new_only", "new_and_changed"])
+    );
+    let inherit_row = schema
+        .iter()
+        .find(|row| row["key"] == json!("subagents_inherit_scopes"))
+        .expect("subagents_inherit_scopes is in schema");
+    assert_eq!(inherit_row["type"], json!("enum"));
+    assert_eq!(
+        inherit_row["options"],
+        json!(["none", "session_only", "all"])
     );
     let described: Vec<&str> = answer["schema"]
         .as_array()

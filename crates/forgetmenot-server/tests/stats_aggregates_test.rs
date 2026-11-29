@@ -17,7 +17,7 @@ use forgetmenot_server::stats::{MEMORY_GET_TOOL, StatsWriter, ToolCallRecord};
 use serde_json::{Value, json};
 
 use common::{
-    TestServer, additional_context, binary_path, example_store_files, hook_fixture,
+    TestServer, additional_context, binary_path, example_store_with_settings, hook_fixture,
     permission_decision,
 };
 
@@ -84,7 +84,12 @@ Stage numbering is written up separately under rocket stages.
 /// So six hook events, one of them stopped; eleven deliveries; three trigger
 /// fires, one of them an activation.
 fn run_sequence() -> TestServer {
-    let server = TestServer::start(example_store_files(), |_| {});
+    let server = TestServer::start(
+        example_store_with_settings(
+            "format_version: 1\nreminder_tokens: 200000\ninterrupt_on: new_and_changed\n",
+        ),
+        |_| {},
+    );
 
     let (_, start) = server.hook(MACHINE, TOKENS, &hook_fixture("session_start"));
     assert!(

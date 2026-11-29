@@ -493,16 +493,16 @@ fn apply(
     // delivery, so `record_delivery` runs if and only if the resolved response
     // channel actually delivers rendered text in this answer.
     let needs = compute_needs(catalog, context, tokens_now, previous);
-    let hold_triggers =
-        if plan.capability.may_hold() && catalog.settings().interrupts(plan.tool_name.as_deref()) {
-            needs
-                .pinned_arrivals(catalog)
-                .into_iter()
-                .map(|(scope, memory)| HoldTrigger { scope, memory })
-                .collect()
-        } else {
-            Vec::new()
-        };
+    let hold_triggers = if plan.capability.may_hold() {
+        catalog
+            .settings()
+            .interrupt_triggers(plan.tool_name.as_deref(), &needs, catalog)
+            .into_iter()
+            .map(|(scope, memory)| HoldTrigger { scope, memory })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let delivers = plan.capability.delivers_when(!hold_triggers.is_empty());
     if delivers {
         record_delivery(context, &needs, catalog, tokens_now);

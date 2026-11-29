@@ -18,7 +18,7 @@ const doc: SettingsDoc = {
     reminder_tokens: 20000,
     interrupt_exempt_tools: ['Read'],
     characters_per_token: 4,
-    mode_setting: 'fast',
+    interrupt_on: 'new_only',
   },
   version: 'a'.repeat(40),
   schema: [
@@ -29,10 +29,10 @@ const doc: SettingsDoc = {
       description: 'Deliver everything that applies again after this many context tokens',
     },
     {
-      key: 'pinned_interrupt_execution',
+      key: 'interrupt_on_session_memories',
       type: 'bool',
-      default: true,
-      description: 'Hold a tool call when a pinned memory is due',
+      default: false,
+      description: 'Allow pinned session memories to hold a tool call',
     },
     {
       key: 'interrupt_exempt_tools',
@@ -53,11 +53,11 @@ const doc: SettingsDoc = {
       description: 'Characters one token is worth',
     },
     {
-      key: 'mode_setting',
+      key: 'interrupt_on',
       type: 'enum',
-      options: ['off', 'fast', 'thorough'],
-      default: 'off',
-      description: 'An enumerated behaviour setting',
+      options: ['never', 'new_only', 'new_and_changed'],
+      default: 'new_only',
+      description: 'When a pinned memory arriving at a tool call holds the call',
     },
   ],
 };
@@ -76,20 +76,20 @@ test('a key the file does not set is shown as unset instead of as its default', 
   const rows = settingRows(doc);
   expect(rows.map((row) => row.key)).toEqual([
     'reminder_tokens',
-    'pinned_interrupt_execution',
+    'interrupt_on_session_memories',
     'interrupt_exempt_tools',
     'tool_result_match_limit',
     'characters_per_token',
-    'mode_setting',
+    'interrupt_on',
   ]);
   expect(rows[0]).toMatchObject({ value: 20000, isDefault: false, control: 'number-or-off' });
-  expect(rows[1]).toMatchObject({ value: true, isDefault: true, control: 'switch' });
+  expect(rows[1]).toMatchObject({ value: false, isDefault: true, control: 'switch' });
   expect(rows[2]).toMatchObject({ value: ['Read'], isDefault: false, control: 'tags' });
   expect(rows[5]).toMatchObject({
-    value: 'fast',
+    value: 'new_only',
     isDefault: false,
     control: 'select',
-    options: ['off', 'fast', 'thorough'],
+    options: ['never', 'new_only', 'new_and_changed'],
   });
 });
 
@@ -164,11 +164,11 @@ test('the page is built from a list of keys of its own rather than from the sche
   );
   expect(keys).toEqual([
     'reminder_tokens',
-    'pinned_interrupt_execution',
+    'interrupt_on_session_memories',
     'interrupt_exempt_tools',
     'tool_result_match_limit',
     'characters_per_token',
-    'mode_setting',
+    'interrupt_on',
   ]);
   expect(element.querySelectorAll('sl-switch')).toHaveLength(1);
   expect(element.querySelectorAll('fmn-tag-field')).toHaveLength(1);
@@ -178,7 +178,7 @@ test('the page is built from a list of keys of its own rather than from the sche
   const options = [...selects[0]!.querySelectorAll('sl-option')].map((opt) =>
     opt.getAttribute('value'),
   );
-  expect(options).toEqual(['off', 'fast', 'thorough']);
+  expect(options).toEqual(['never', 'new_only', 'new_and_changed']);
   // Nothing has changed yet, so there is nothing to commit.
   expect(element.querySelector('fmn-commit-bar')).toBeNull();
 });
@@ -256,7 +256,7 @@ test('selecting a new option on an enum setting sends that string value on save'
 
   const select = element.querySelector('sl-select');
   expect(select, 'the enum setting must render a select control').not.toBeNull();
-  select!.value = 'thorough';
+  select!.value = 'new_and_changed';
   select!.dispatchEvent(new CustomEvent('sl-change', { bubbles: true }));
   await settle(element);
 
@@ -264,14 +264,14 @@ test('selecting a new option on an enum setting sends that string value on save'
   expect(bar, 'changing an enum setting must offer to save').not.toBeNull();
   bar?.dispatchEvent(
     new CustomEvent('fmn-commit-change', {
-      detail: { commitTitle: 'use thorough mode', commitBody: '' },
+      detail: { commitTitle: 'interrupt on changes too', commitBody: '' },
     }),
   );
   bar?.dispatchEvent(new CustomEvent('fmn-save'));
   await settle(element);
 
   expect(putSetting).toHaveBeenCalledWith(
-    'mode_setting',
-    expect.objectContaining({ value: 'thorough' }),
+    'interrupt_on',
+    expect.objectContaining({ value: 'new_and_changed' }),
   );
 });

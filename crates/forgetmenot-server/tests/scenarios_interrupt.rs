@@ -151,7 +151,12 @@ const REWRITTEN: &str = "# Part numbers are allocated by the parts office\n\n\
 /// nothing and goes ahead.
 #[test]
 fn an_edit_between_the_hold_and_the_reissue_holds_the_call_again_with_the_new_text() {
-    let world = World::new().store(Store::example()).build();
+    let world = World::new()
+        .store(Store::example())
+        .settings(|settings| {
+            settings.interrupt_on("new_and_changed");
+        })
+        .build();
     let session = world.claude(ALPHA).session();
 
     session.start_in(QUIET);
@@ -164,7 +169,7 @@ fn an_edit_between_the_hold_and_the_reissue_holds_the_call_again_with_the_new_te
     let held_again = held.reissue().assert(|answer| {
         assert!(
             answer.held(),
-            "the rule moved since the hold, so the call is stopped under the version it moved to"
+            "under interrupt_on=new_and_changed, an edit holds the call again"
         );
         assert!(
             answer.delivers_full("widget-naming"),
@@ -178,6 +183,157 @@ fn an_edit_between_the_hold_and_the_reissue_holds_the_call_again_with_the_new_te
             "the new version was recorded at the second hold, so the third call goes ahead"
         );
     });
+}
+
+/// Detects `interrupt_on = new_only` (the default) holding a tool call on an
+/// edit to an already-seen pinned memory, or dropping the updated text.
+#[test]
+fn default_interrupt_on_new_only_delivers_edits_to_seen_pinned_memories_without_holding() {
+    let world = World::new().store(Store::example()).build();
+    let session = world.claude(ALPHA).session();
+
+    session.start_in(QUIET);
+    let held = session.tool("Bash", bash(WIDGET_COMMAND)).assert(|answer| {
+        assert!(answer.held(), "a brand-new pinned memory holds the call");
+    });
+
+    world.rewrite_memory("widget-naming", REWRITTEN);
+
+    held.reissue()
+        .assert(|answer| {
+            assert!(
+                answer.allowed(),
+                "under new_only, an edit to an already-seen pinned memory must not hold"
+            );
+            assert!(
+                answer.delivers_full("widget-naming"),
+                "the updated pinned memory must still be delivered inline"
+            );
+        })
+        .run();
+}
+
+/// Detects `interrupt_on_session_memories` failing to keep session-scoped
+/// pinned memories from holding calls by default, or failing to hold when
+/// explicitly enabled.
+#[test]
+fn session_scoped_pinned_memories_do_not_hold_by_default_but_do_when_enabled() {
+    let store_with_pinned_session = |session_id: &str| {
+        Store::example().memory(
+            &format!("sessions/{ALPHA}/{session_id}/pinned-note"),
+            |memory| {
+                memory
+                    .pinned()
+                    .scope(format!("session:{ALPHA}/{session_id}"))
+                    .description("Pinned scratchpad for this session")
+                    .body("# Session scratchpad\n\nKeep track of the bracket measurements.\n");
+            },
+        )
+    };
+
+    // Default (`interrupt_on_session_memories: false`): new pinned session memory
+    // delivers inline without holding.
+    let default_world = World::new()
+        .store(store_with_pinned_session("sess-default"))
+        .build();
+    let session = default_world.claude(ALPHA).session_named("sess-default");
+    session
+        .tool("Read", read("/home/dev/parts/README.md"))
+        .assert(|answer| {
+            assert!(
+                answer.held(),
+                "global bench-power is new and still holds on first event"
+            );
+        });
+    // Now add a brand-new pinned session memory mid-session via MCP / direct commit.
+    let session_note_id = format!("sessions/{ALPHA}/sess-default/second-note");
+    default_world.edit_outside(
+        "add second pinned session note",
+        vec![(
+            format!("memories/{session_note_id}.md"),
+            Some(
+                format!(
+                    "---\nname: second-note\ndescription: Another session note\nmetadata:\n  pinned: true\n  scope: session:{ALPHA}/sess-default\n---\n# Second note\n\nMeasure twice.\n"
+                )
+                .into_bytes(),
+            ),
+        )],
+    );
+    session
+        .tool("Read", read("/home/dev/parts/README.md"))
+        .assert(|answer| {
+            assert!(
+                answer.allowed(),
+                "a new pinned session memory must not hold when interrupt_on_session_memories is false"
+            );
+            assert!(
+                answer.delivers_full(&session_note_id),
+                "the new pinned session memory must still be delivered inline"
+            );
+        })
+        .run();
+
+    // Explicit `interrupt_on_session_memories: true`: new pinned session memory holds.
+    let enabled_world = World::new()
+        .store(store_with_pinned_session("sess-enabled"))
+        .settings(|settings| {
+            settings.interrupt_on_session_memories(true);
+        })
+        .build();
+    let enabled_session = enabled_world.claude(ALPHA).session_named("sess-enabled");
+    enabled_session.start_in(QUIET);
+    let enabled_note_id = format!("sessions/{ALPHA}/sess-enabled/second-note");
+    enabled_world.edit_outside(
+        "add second pinned session note",
+        vec![(
+            format!("memories/{enabled_note_id}.md"),
+            Some(
+                format!(
+                    "---\nname: second-note\ndescription: Another session note\nmetadata:\n  pinned: true\n  scope: session:{ALPHA}/sess-enabled\n---\n# Second note\n\nMeasure twice.\n"
+                )
+                .into_bytes(),
+            ),
+        )],
+    );
+    enabled_session
+        .tool("Read", read("/home/dev/parts/README.md"))
+        .assert(|answer| {
+            assert!(
+                answer.held(),
+                "a new pinned session memory must hold when interrupt_on_session_memories is true"
+            );
+            assert!(answer.delivers_full(&enabled_note_id));
+        });
+}
+
+/// Detects Claude Code's internal control tools (`StructuredOutput`,
+/// `SubagentHandback`) being held when a pinned memory is due, or firing
+/// triggers from their payload.
+#[test]
+fn harness_control_tools_are_never_held_and_never_fire_triggers() {
+    for control_tool in ["StructuredOutput", "SubagentHandback"] {
+        let world = World::new().store(Store::example()).build();
+        let session = world.claude(ALPHA).session();
+        // Start with no session_start so global `bench-power` is new and due,
+        // and pass "widgets" in input to verify triggers do not fire either.
+        session
+            .tool(control_tool, json!({ "result": "widgets summary" }))
+            .assert(|answer| {
+                assert!(
+                    answer.allowed(),
+                    "{control_tool} must never be held even when a pinned memory is new"
+                );
+                assert!(
+                    answer.delivers_full("bench-power"),
+                    "{control_tool} still delivers due memories inline"
+                );
+                assert!(
+                    !answer.delivers_full("widget-naming"),
+                    "{control_tool} input must not fire the widgets trigger"
+                );
+            })
+            .run();
+    }
 }
 
 /// Detects a hold decided against the wrong context's record: a subagent and the

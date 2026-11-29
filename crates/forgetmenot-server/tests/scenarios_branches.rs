@@ -134,7 +134,12 @@ fn a_branch_is_invisible_until_it_lands_and_then_reaches_every_other_context() {
 /// branch's word arriving, or as the rewrite not arriving at all.
 #[test]
 fn a_conflicting_land_is_refused_and_delivers_nothing() {
-    let world = World::new().store(Store::example()).build();
+    let world = World::new()
+        .store(Store::example())
+        .settings(|settings| {
+            settings.interrupt_on("new_and_changed");
+        })
+        .build();
     let claude = world.claude(ALPHA);
     let writer = claude.session_named("session-1");
     let other = claude.session_named("session-2");

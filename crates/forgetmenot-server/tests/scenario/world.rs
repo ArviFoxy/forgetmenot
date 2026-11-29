@@ -327,9 +327,15 @@ impl SettingsBuilder {
         self.set("reminder_tokens", json!(tokens))
     }
 
-    /// Hold a tool call when a pinned memory is due and unseen.
-    pub fn pinned_interrupt_execution(&mut self, hold: bool) -> &mut Self {
-        self.set("pinned_interrupt_execution", json!(hold))
+    /// When a pinned memory arriving at a tool call holds the call:
+    /// `"never"`, `"new_only"`, or `"new_and_changed"`.
+    pub fn interrupt_on(&mut self, mode: &str) -> &mut Self {
+        self.set("interrupt_on", json!(mode))
+    }
+
+    /// Whether pinned memories belonging to a session scope may hold a call.
+    pub fn interrupt_on_session_memories(&mut self, allow: bool) -> &mut Self {
+        self.set("interrupt_on_session_memories", json!(allow))
     }
 
     /// Tool names that are never held.
@@ -348,9 +354,10 @@ impl SettingsBuilder {
         self.set("trigger_exempt_tools", names(tools))
     }
 
-    /// Whether a subagent starts with its parent's active scopes.
-    pub fn subagents_inherit_scopes(&mut self, inherit: bool) -> &mut Self {
-        self.set("subagents_inherit_scopes", json!(inherit))
+    /// Which scopes a subagent inherits from its parent:
+    /// `"none"`, `"session_only"`, or `"all"`.
+    pub fn subagents_inherit_scopes(&mut self, mode: &str) -> &mut Self {
+        self.set("subagents_inherit_scopes", json!(mode))
     }
 
     /// Whether the descriptions of unpinned memories are delivered.

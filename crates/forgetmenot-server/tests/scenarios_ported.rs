@@ -70,12 +70,13 @@ fn an_edit_committed_behind_the_server_reaches_another_machines_session_at_its_n
         .tool("Read", read("/home/dev/notes/README.md"))
         .assert(|answer| {
             assert!(
-                answer.held(),
-                "a changed pinned memory at a PreToolUse holds the call"
+                answer.allowed(),
+                "under default interrupt_on=new_only, an edit to an already-seen pinned memory \
+                 delivers inline without holding"
             );
             assert!(
                 answer.delivers_full("bench-power"),
-                "the held call carries the version the store now holds"
+                "the answer carries the version the store now holds"
             );
             assert!(
                 !answer.delivers_index("reading-list")

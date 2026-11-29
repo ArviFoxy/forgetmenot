@@ -307,13 +307,18 @@ impl ContextState {
 }
 
 /// The scopes a context starts in: everything global, everything for its
-/// machine, and its own session's silo.
+/// The base scopes every context (main session or subagent) starts in:
+/// `global` and `machine:<machine>`.
+pub fn base_scopes(machine: &str) -> BTreeSet<ScopeId> {
+    BTreeSet::from([ScopeId::global(), ScopeId::machine(machine)])
+}
+
+/// The three scopes a main session starts in: `global`, `machine:<machine>`,
+/// and its own session's silo.
 pub fn initial_active(machine: &str, session_id: &str) -> BTreeSet<ScopeId> {
-    BTreeSet::from([
-        ScopeId::global(),
-        ScopeId::machine(machine),
-        ScopeId::session(machine, session_id),
-    ])
+    let mut scopes = base_scopes(machine);
+    scopes.insert(ScopeId::session(machine, session_id));
+    scopes
 }
 
 /// Why a memory stopped being delivered.

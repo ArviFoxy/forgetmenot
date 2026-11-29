@@ -1252,10 +1252,10 @@ fn check_exits_zero_and_reports_counts_on_the_example_store() {
 #[test]
 fn check_exits_one_and_names_the_setting_a_store_gets_wrong() {
     for (settings, expected) in [
-        ("remind_tokens: 1000\n", "remind_tokens"),
+        ("format_version: 1\nremind_tokens: 1000\n", "remind_tokens"),
         (
-            "pinned_interrupt_execution: sometimes\n",
-            "pinned_interrupt_execution",
+            "format_version: 1\ninterrupt_on: sometimes\n",
+            "interrupt_on",
         ),
     ] {
         let store = store_with(&[("config.yml", settings.as_bytes())]);
@@ -1271,6 +1271,49 @@ fn check_exits_one_and_names_the_setting_a_store_gets_wrong() {
             "check did not name the file and the setting for {settings:?}:\n{stdout}"
         );
     }
+}
+
+/// Detects `check` accepting an unmigrated v0 store or `migrate` failing to
+/// upgrade it into a clean v1 store.
+#[test]
+fn check_detects_unmigrated_v0_store_and_migrate_upgrades_it_cleanly() {
+    let store = store_with(&[(
+        "config.yml",
+        b"pinned_interrupt_execution: true\nsubagents_inherit_scopes: false\nreminder_tokens: 42000\n",
+    )]);
+
+    let before_check = run_check(store.path());
+    assert_eq!(
+        before_check.status.code(),
+        Some(1),
+        "check must exit 1 on an unmigrated v0 store"
+    );
+    let before_stdout = String::from_utf8_lossy(&before_check.stdout);
+    assert!(
+        before_stdout.contains("format_version") && before_stdout.contains("migrate"),
+        "check must tell the operator to migrate the store:\n{before_stdout}"
+    );
+
+    let migrate_out = Command::new(binary_path())
+        .arg("migrate")
+        .arg("--store")
+        .arg(store.path())
+        .output()
+        .expect("migrate runs");
+    assert!(
+        migrate_out.status.success(),
+        "migrate must succeed on a v0 store:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&migrate_out.stdout),
+        String::from_utf8_lossy(&migrate_out.stderr)
+    );
+
+    let after_check = run_check(store.path());
+    assert!(
+        after_check.status.success(),
+        "check must exit 0 after migrating:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&after_check.stdout),
+        String::from_utf8_lossy(&after_check.stderr)
+    );
 }
 
 /// Detects a `check` that exits zero on a broken store, or one that reports the

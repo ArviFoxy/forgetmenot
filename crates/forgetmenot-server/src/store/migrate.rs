@@ -24,7 +24,7 @@ use super::git::{GitError, GitRepo};
 use super::settings::{self, FORMAT_VERSION_KEY, SETTINGS_PATH, SettingsError};
 
 /// The store format version this build reads and writes.
-pub const CURRENT_VERSION: u32 = 0;
+pub const CURRENT_VERSION: u32 = 1;
 
 /// The version to stamp onto a newly created `config.yml`, or `None` while the
 /// current format version is still 0.
@@ -53,7 +53,70 @@ pub struct Step {
 
 /// The migration chain in order, each step reading the version the step before
 /// it wrote.
-pub const STEPS: &[Step] = &[];
+pub const STEPS: &[Step] = &[Step {
+    from: 0,
+    title: "Migrate interrupt and subagent inheritance settings",
+    summary: "Replace pinned_interrupt_execution with interrupt_on (true -> new_only, false -> never) and convert boolean subagents_inherit_scopes to none/all",
+    apply: migrate_v0_to_v1,
+}];
+
+/// Version 0 -> 1:
+/// - `pinned_interrupt_execution`: `true` -> `interrupt_on: new_only`, `false` -> `interrupt_on: never`
+/// - `subagents_inherit_scopes`: `true` -> `"all"`, `false` -> `"none"`
+///
+/// All other keys and their relative order are preserved untouched.
+fn migrate_v0_to_v1(files: &mut TreeFiles) -> Result<(), String> {
+    let Some(bytes) = files.get(SETTINGS_PATH) else {
+        return Ok(());
+    };
+    let existing = parse_config_mapping(bytes).map_err(|error| error.to_string())?;
+    let pinned_key = Yaml::String("pinned_interrupt_execution".to_string());
+    let interrupt_on_key = Yaml::String("interrupt_on".to_string());
+    let inherit_key = Yaml::String("subagents_inherit_scopes".to_string());
+    let has_interrupt_on = existing.contains_key(&interrupt_on_key);
+
+    let mut updated = Mapping::with_capacity(existing.len());
+    for (key, value) in existing {
+        if key == pinned_key {
+            let mapped = match value {
+                Yaml::Bool(true) => "new_only",
+                Yaml::Bool(false) => "never",
+                other => {
+                    return Err(format!(
+                        "pinned_interrupt_execution must be a bool, found {}",
+                        settings::describe_yaml_value(&other)
+                    ));
+                }
+            };
+            if !has_interrupt_on {
+                updated.insert(interrupt_on_key.clone(), Yaml::String(mapped.to_string()));
+            }
+        } else if key == inherit_key {
+            let mapped = match value {
+                Yaml::Bool(true) => Yaml::String("all".to_string()),
+                Yaml::Bool(false) => Yaml::String("none".to_string()),
+                Yaml::String(ref text)
+                    if matches!(text.as_str(), "none" | "session_only" | "all") =>
+                {
+                    value
+                }
+                other => {
+                    return Err(format!(
+                        "subagents_inherit_scopes must be a bool or one of none, session_only, all; found {}",
+                        settings::describe_yaml_value(&other)
+                    ));
+                }
+            };
+            updated.insert(inherit_key.clone(), mapped);
+        } else {
+            updated.insert(key, value);
+        }
+    }
+
+    let rendered = settings::render(&updated).map_err(|error| error.to_string())?;
+    files.insert(SETTINGS_PATH.to_string(), rendered.into_bytes());
+    Ok(())
+}
 
 /// Why a store migration could not inspect or upgrade a store.
 #[derive(Debug, thiserror::Error)]
@@ -537,5 +600,48 @@ mod tests {
         let second = migrate_repo(&repo, TEST_STEPS, 2).expect("second run succeeds");
         assert!(second.is_none());
         assert_eq!(repo.head_oid().unwrap(), report.commit_oid);
+    }
+
+    /// Detects v0 -> v1 migration mis-mapping `pinned_interrupt_execution` or
+    /// `subagents_inherit_scopes`, or dropping unrelated settings keys.
+    #[test]
+    fn v0_to_v1_migrates_legacy_booleans_to_enums_and_stamps_format_version() {
+        for (input, expected_interrupt_on, expected_inherit) in [
+            (
+                "pinned_interrupt_execution: true\nsubagents_inherit_scopes: false\nreminder_tokens: 50000\n",
+                settings::InterruptOn::NewOnly,
+                settings::SubagentInheritance::None,
+            ),
+            (
+                "pinned_interrupt_execution: false\nsubagents_inherit_scopes: true\n",
+                settings::InterruptOn::Never,
+                settings::SubagentInheritance::All,
+            ),
+        ] {
+            let mut files = BTreeMap::new();
+            files.insert(SETTINGS_PATH.to_string(), input.as_bytes().to_vec());
+
+            let migration = run_steps(&files, STEPS, CURRENT_VERSION)
+                .expect("v0 -> v1 succeeds")
+                .expect("produces changes");
+            let changed: BTreeMap<_, _> = migration.changed.into_iter().collect();
+            let config_bytes = changed
+                .get(SETTINGS_PATH)
+                .and_then(|value| value.as_deref())
+                .expect("config.yml updated");
+
+            let (parsed, problems) = settings::parse(config_bytes).expect("migrated config parses");
+            assert_eq!(
+                problems,
+                Vec::new(),
+                "migrated config must have zero validation problems: {problems:?}"
+            );
+            assert_eq!(parsed.format_version, 1);
+            assert_eq!(parsed.settings.interrupt_on, expected_interrupt_on);
+            assert_eq!(parsed.settings.subagents_inherit_scopes, expected_inherit);
+            if input.contains("reminder_tokens") {
+                assert_eq!(parsed.settings.reminder_tokens, Some(50_000));
+            }
+        }
     }
 }

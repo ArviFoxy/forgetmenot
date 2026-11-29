@@ -14,27 +14,33 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify};
 
-use super::{ContextKey, ContextState, initial_active, migrate};
+use super::{ContextKey, ContextState, base_scopes, initial_active, migrate};
 use crate::stats::activations::{Activation, Cause};
 use crate::stats::{ActivationLog, ActivationRecord, Activations};
-use crate::store::settings::Settings;
+use crate::store::ScopeId;
+use crate::store::settings::{Settings, SubagentInheritance};
 
 /// What a subagent's context starts with, which the store's settings decide.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Inheritance {
-    /// The scopes its session had active when it was spawned.
-    FromParent,
-    /// Only the scopes every context has: global, its machine and its session.
-    ImplicitOnly,
-}
+pub type Inheritance = SubagentInheritance;
 
-impl Inheritance {
-    /// What the store's settings ask for.
-    pub fn of(settings: &Settings) -> Self {
-        match settings.subagents_inherit_scopes {
-            true => Inheritance::FromParent,
-            false => Inheritance::ImplicitOnly,
+/// The scopes a newly created subagent context starts with given its parent's
+/// active scopes and the store's inheritance policy.
+pub fn subagent_initial_scopes(
+    key: &ContextKey,
+    parent_active: &BTreeSet<ScopeId>,
+    inheritance: Inheritance,
+) -> BTreeSet<ScopeId> {
+    match inheritance {
+        SubagentInheritance::None => base_scopes(&key.machine),
+        SubagentInheritance::SessionOnly => {
+            let mut scopes = base_scopes(&key.machine);
+            let session_scope = ScopeId::session(&key.machine, &key.session_id);
+            if parent_active.contains(&session_scope) {
+                scopes.insert(session_scope);
+            }
+            scopes
         }
+        SubagentInheritance::All => parent_active.clone(),
     }
 }
 
@@ -58,7 +64,7 @@ impl Creation {
     /// inherits from the session it runs in.
     pub fn in_session(settings: &Settings) -> Self {
         Self {
-            inheritance: Inheritance::of(settings),
+            inheritance: settings.subagents_inherit_scopes,
             parent: None,
         }
     }
@@ -67,7 +73,7 @@ impl Creation {
     /// spawner was another subagent or the session itself.
     pub fn spawned_by(settings: &Settings, parent: Option<ContextKey>) -> Self {
         Self {
-            inheritance: Inheritance::of(settings),
+            inheritance: settings.subagents_inherit_scopes,
             parent,
         }
     }
@@ -242,12 +248,7 @@ impl ContextRegistry {
             // parent's lock.
             let (active, kept_off, session_directory) = {
                 let parent = parent.lock().await;
-                let active = match creation.inheritance {
-                    Inheritance::FromParent => parent.active.clone(),
-                    // The parent is still the parent: what changes is only what
-                    // the child starts with.
-                    Inheritance::ImplicitOnly => initial_active(&key.machine, &key.session_id),
-                };
+                let active = subagent_initial_scopes(key, &parent.active, creation.inheritance);
                 // The session directory is a fact about the session the
                 // subagent runs in, not a scope, so it is inherited either way.
                 // So are the scopes kept off: a subagent of a context that keeps
@@ -450,7 +451,7 @@ mod tests {
     /// asks for a subagent to start with its parent's scopes.
     fn under_a_session() -> Creation {
         Creation {
-            inheritance: Inheritance::FromParent,
+            inheritance: Inheritance::All,
             parent: None,
         }
     }
@@ -458,7 +459,7 @@ mod tests {
     /// The same, for a subagent `parent` spawned.
     fn spawned_by(parent: &ContextKey) -> Creation {
         Creation {
-            inheritance: Inheritance::FromParent,
+            inheritance: Inheritance::All,
             parent: Some(parent.clone()),
         }
     }
@@ -485,7 +486,7 @@ mod tests {
                 &child,
                 now,
                 Creation {
-                    inheritance: Inheritance::ImplicitOnly,
+                    inheritance: Inheritance::None,
                     parent: None,
                 },
                 |state| (state.session_directory.clone(), state.active.clone()),
@@ -497,10 +498,28 @@ mod tests {
             Some(STARTED_IN),
             "the subagent runs in the session that began in {STARTED_IN}"
         );
-        assert!(
-            !active.contains(&ScopeId::new("widgets")),
-            "this store starts a subagent from the implicit scopes, so the directory cannot \
-             have come with the scopes, got {active:?}"
+        assert_eq!(
+            active,
+            base_scopes("alpha"),
+            "with inheritance=none the subagent starts with only global and machine scopes, got {active:?}"
+        );
+
+        let session_only_child = ContextKey::subagent("alpha", "session-1", "agent-8");
+        let session_only_active = registry
+            .with_context(
+                &session_only_child,
+                now,
+                Creation {
+                    inheritance: Inheritance::SessionOnly,
+                    parent: None,
+                },
+                |state| state.active.clone(),
+            )
+            .await;
+        assert_eq!(
+            session_only_active,
+            initial_active("alpha", "session-1"),
+            "with inheritance=session_only the subagent gets global, machine, and session scopes only"
         );
     }
 

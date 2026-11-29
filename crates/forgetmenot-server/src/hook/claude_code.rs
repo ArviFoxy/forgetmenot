@@ -99,9 +99,16 @@ pub fn plan(
             tool_input,
             ..
         } => {
-            plan.capability = EventCapability::Gate {
-                on_allow: GateDelivery::InlineContext,
-                on_hold: HoldDelivery::InlineInReason,
+            plan.capability = if is_harness_control_tool(tool_name) {
+                // Harness control tools finalize structured output or subagent
+                // handback; holding them aborts the harness control flow, so
+                // they may deliver context inline but never gate/deny.
+                EventCapability::Deliver
+            } else {
+                EventCapability::Gate {
+                    on_allow: GateDelivery::InlineContext,
+                    on_hold: HoldDelivery::InlineInReason,
+                }
             };
             plan.matches_directories = true;
             plan.tool_name = Some(tool_name.clone());
@@ -180,17 +187,27 @@ pub fn plan(
     Some(plan)
 }
 
+/// Claude Code internal harness control tools that must never be held and
+/// whose inputs and results must never fire memory triggers.
+const HARNESS_CONTROL_TOOLS: &[&str] = &["StructuredOutput", "SubagentHandback"];
+
+fn is_harness_control_tool(tool_name: &str) -> bool {
+    HARNESS_CONTROL_TOOLS.contains(&tool_name)
+}
+
 /// Whether the name, the input and the result of `tool_name` are kept out of the
 /// texts the triggers are matched against.
 ///
-/// Two tools are exempt: this server's own MCP tools, whose inputs and answers
-/// carry scope ids, memory ids, session keys and whole memory bodies, so
-/// matching them activates scopes from the memory system's traffic rather than
-/// from the work; and whatever the store lists in `trigger_exempt_tools`. The
-/// directories a tool call reports are matched either way, because a directory
-/// says where the session is working whatever tool named it.
+/// Three classes of tools are exempt: this server's own MCP tools, whose inputs
+/// and answers carry scope ids, memory ids, session keys and whole memory
+/// bodies; Claude Code's own harness control tools (`StructuredOutput`,
+/// `SubagentHandback`); and whatever the store lists in `trigger_exempt_tools`.
+/// The directories a tool call reports are matched either way, because a
+/// directory says where the session is working whatever tool named it.
 pub fn triggers_exempt(settings: &Settings, tool_name: &str) -> bool {
-    is_forgetmenot_tool(tool_name) || listed_exempt(settings, tool_name)
+    is_forgetmenot_tool(tool_name)
+        || is_harness_control_tool(tool_name)
+        || listed_exempt(settings, tool_name)
 }
 
 /// Whether `tool_name` is one of this server's own MCP tools as a client names
@@ -868,5 +885,45 @@ mod tests {
             !inside.tokens_are_the_parents,
             "an event inside the subagent reports the subagent's own size"
         );
+    }
+
+    /// Detects Claude Code's internal harness control tools being treated as
+    /// ordinary gateable tools or having their payloads matched against
+    /// triggers: holding `StructuredOutput` or `SubagentHandback` breaks the
+    /// harness's return path.
+    #[test]
+    fn harness_control_tools_deliver_without_gating_and_are_exempt_from_triggers() {
+        for tool in ["StructuredOutput", "SubagentHandback"] {
+            let pre = plan_of(
+                &event(json!({
+                    "hook_event_name": "PreToolUse",
+                    "session_id": "session-1",
+                    "cwd": "/home/dev/parts",
+                    "tool_name": tool,
+                    "tool_input": { "summary": "widgets rocket report" }
+                })),
+                "alpha",
+            )
+            .expect("PreToolUse is planned");
+            assert_eq!(
+                pre.capability,
+                EventCapability::Deliver,
+                "{tool} must deliver inline and never hold"
+            );
+            assert!(
+                texts_on(&pre, TriggerField::ToolName).is_empty()
+                    && texts_on(&pre, TriggerField::ToolInput).is_empty(),
+                "{tool} inputs must not fire triggers, got {:?}",
+                pre.texts
+            );
+
+            let post = plan_of(&tool_result(tool, "widgets rocket report"), "alpha")
+                .expect("PostToolUse is planned");
+            assert!(
+                texts_on(&post, TriggerField::ToolResult).is_empty(),
+                "{tool} results must not fire triggers, got {:?}",
+                post.texts
+            );
+        }
     }
 }
