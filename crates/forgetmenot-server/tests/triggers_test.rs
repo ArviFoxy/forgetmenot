@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use forgetmenot_server::store::ScopeId;
-use forgetmenot_server::store::scope::{Trigger, TriggerField};
+use forgetmenot_server::store::scope::{Trigger, TriggerField, TriggerOn};
 use forgetmenot_server::triggers::{TriggerIndex, TriggerIndexBuilder};
 
 use common::store_with;
@@ -30,7 +30,7 @@ fn index_with(triggers: &[(&str, TriggerField, &str, Option<&str>)]) -> TriggerI
             .push(
                 ScopeId::new(*scope),
                 &Trigger {
-                    on: Some(*field),
+                    on: Some((*field).into()),
                     pattern: pattern.to_string(),
                     machine: machine.map(str::to_string),
                 },
@@ -285,7 +285,7 @@ fn matching_a_large_text_against_many_patterns_stays_within_the_time_limit() {
             .push(
                 ScopeId::new(format!("scope-{number}")),
                 &Trigger {
-                    on: Some(TriggerField::ToolResult),
+                    on: Some(TriggerField::ToolResult.into()),
                     pattern: format!(r"\bmarker{number}\b"),
                     machine: None,
                 },
@@ -320,4 +320,91 @@ fn matching_a_large_text_against_many_patterns_stays_within_the_time_limit() {
         "matching {} KiB against {MANY_PATTERNS} patterns took {elapsed:?}, over the {MATCH_TIME_LIMIT:?} limit",
         text.len() / 1024
     );
+}
+
+/// Detects a multi-field trigger firing on fields it did not name, missing one
+/// of the fields it did name, miscounting logical triggers, or reporting the
+/// wrong concrete field on a hit.
+#[test]
+fn a_multi_field_trigger_fires_only_on_its_listed_fields_and_counts_as_one_trigger() {
+    let trigger = Trigger {
+        on: Some(TriggerOn::Many(vec![
+            TriggerField::UserMessage,
+            TriggerField::AgentMessage,
+        ])),
+        pattern: r"\bwidget\b".to_string(),
+        machine: Some("alpha".to_string()),
+    };
+    let mut builder = TriggerIndexBuilder::new();
+    builder
+        .push(ScopeId::new("widgets"), &trigger)
+        .expect("a list of distinct concrete fields compiles");
+    let index = builder.build(BTreeMap::new()).expect("the index compiles");
+
+    assert_eq!(
+        index.len(),
+        1,
+        "a multi-field trigger must count as one logical trigger"
+    );
+
+    for field in [TriggerField::UserMessage, TriggerField::AgentMessage] {
+        let hits = index.fire(field, "check the widget", "alpha");
+        assert_eq!(hits.len(), 1, "must fire once on {field}, got {hits:?}");
+        assert_eq!(hits[0].field, field, "hit must report the matched field");
+        let evidence = index.evidence(&hits[0], "check the widget");
+        assert_eq!(
+            evidence.trigger, trigger,
+            "evidence must preserve the written multi-field trigger"
+        );
+        assert!(
+            index.fire(field, "check the widget", "beta").is_empty(),
+            "machine qualifier must apply to every listed field ({field})"
+        );
+    }
+
+    for field in TriggerField::ALL {
+        if matches!(
+            field,
+            TriggerField::UserMessage | TriggerField::AgentMessage
+        ) {
+            continue;
+        }
+        assert!(
+            index.fire(field, "check the widget", "alpha").is_empty(),
+            "multi-field trigger must not fire on unlisted field {field}"
+        );
+    }
+
+    // Querying `Any` (used by the trigger test page) must report the logical trigger once.
+    let any_hits = index.fire(TriggerField::Any, "check the widget", "alpha");
+    assert_eq!(
+        any_hits.len(),
+        1,
+        "querying Any must match the logical trigger once, got {any_hits:?}"
+    );
+}
+
+/// Detects invalid multi-field selectors entering the trigger index.
+#[test]
+fn invalid_multi_field_selectors_are_refused_by_the_builder() {
+    for bad in [
+        TriggerOn::Many(vec![]),
+        TriggerOn::Many(vec![TriggerField::Any]),
+        TriggerOn::Many(vec![TriggerField::UserMessage, TriggerField::Any]),
+        TriggerOn::Many(vec![TriggerField::ToolInput, TriggerField::ToolInput]),
+    ] {
+        let mut builder = TriggerIndexBuilder::new();
+        let result = builder.push(
+            ScopeId::new("widgets"),
+            &Trigger {
+                on: Some(bad.clone()),
+                pattern: r"\bwidget\b".to_string(),
+                machine: None,
+            },
+        );
+        assert!(
+            result.is_err(),
+            "builder must refuse invalid selector {bad}"
+        );
+    }
 }

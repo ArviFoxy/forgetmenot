@@ -24,7 +24,16 @@ use regex::{Regex, RegexSet};
 use serde::{Deserialize, Serialize};
 
 use crate::store::ScopeId;
-use crate::store::scope::{Trigger, TriggerField};
+use crate::store::scope::{Trigger, TriggerField, TriggerOnProblem};
+
+/// Why a trigger could not be added to a [`TriggerIndexBuilder`].
+#[derive(Debug, thiserror::Error)]
+pub enum TriggerBuildError {
+    #[error(transparent)]
+    Selector(#[from] TriggerOnProblem),
+    #[error(transparent)]
+    Pattern(#[from] regex::Error),
+}
 
 /// One compiled trigger and where it came from.
 #[derive(Clone, Debug)]
@@ -241,12 +250,15 @@ impl TriggerIndexBuilder {
         }
     }
 
-    /// Add one trigger of `scope`, as its file writes it, or return the compile
-    /// error of its pattern.
+    /// Add one trigger of `scope`, as its file writes it, or return why its
+    /// selector or pattern is invalid.
     ///
-    /// A trigger on `any` is added to every field, so that the cost of matching
-    /// one text stays the one pass over it.
-    pub fn push(&mut self, scope: ScopeId, trigger: &Trigger) -> Result<(), regex::Error> {
+    /// A trigger on `any` or on a list of fields is added to each targeted
+    /// field's automaton, so the cost of matching one text stays a single pass
+    /// over it while the logical trigger is recorded once in `sources` and
+    /// `every`.
+    pub fn push(&mut self, scope: ScopeId, trigger: &Trigger) -> Result<(), TriggerBuildError> {
+        trigger.validate_on()?;
         let regex = Regex::new(&trigger.pattern)?;
         let compiled = CompiledTrigger {
             scope,
@@ -258,13 +270,11 @@ impl TriggerIndexBuilder {
             trigger: trigger.clone(),
             regex,
         });
-        match trigger.field().index() {
-            Some(position) => self.per_field[position].push(compiled.clone()),
-            None => {
-                for slot in &mut self.per_field {
-                    slot.push(compiled.clone());
-                }
-            }
+        for field in trigger.target_fields() {
+            let position = field
+                .index()
+                .expect("target_fields returns only concrete fields");
+            self.per_field[position].push(compiled.clone());
         }
         self.every.push(compiled);
         Ok(())

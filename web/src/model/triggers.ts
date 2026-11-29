@@ -19,20 +19,47 @@ export const triggerFields: TriggerField[] = [
  */
 export const triggerFieldChoices: TriggerField[] = ['any', ...triggerFields];
 
-/** The field a trigger matches on: `any` when the file says nothing. */
-export function fieldOf(trigger: Trigger): TriggerField {
-  return trigger.on ?? 'any';
+/**
+ * The concrete fields selected by a trigger, in order and without duplicates.
+ * An empty list represents `any` (every text the hook sees).
+ */
+export function selectedFields(trigger: Trigger): TriggerField[] {
+  if (trigger.on === undefined || trigger.on === 'any') return [];
+  const raw = Array.isArray(trigger.on) ? trigger.on : [trigger.on];
+  const seen = new Set<TriggerField>();
+  const result: TriggerField[] = [];
+  for (const field of raw) {
+    if (field === 'any' || seen.has(field)) continue;
+    seen.add(field);
+    result.push(field);
+  }
+  return result;
 }
 
 /**
- * The trigger with its field changed. `any` is written by leaving `on` out, so that
- * the file keeps the shape the server writes; the machine is a condition of its own
- * and survives the change of field.
+ * The trigger with its fields changed. Zero fields leaves `on` out (`any`),
+ * one field writes a scalar `on: field`, and two or more write `on: [...]`.
+ * The machine is a condition of its own and survives the change of fields.
  */
-export function withField(trigger: Trigger, field: TriggerField): Trigger {
+export function withFields(trigger: Trigger, fields: TriggerField[]): Trigger {
   const { machine, pattern } = trigger;
   const kept = machine !== undefined && machine !== '' ? { machine } : {};
-  return field === 'any' ? { pattern, ...kept } : { on: field, pattern, ...kept };
+  const unique: TriggerField[] = [];
+  const seen = new Set<TriggerField>();
+  for (const field of fields) {
+    if (field === 'any' || seen.has(field)) continue;
+    seen.add(field);
+    unique.push(field);
+  }
+  if (unique.length === 0) return { pattern, ...kept };
+  if (unique.length === 1) return { on: unique[0], pattern, ...kept };
+  return { on: unique, pattern, ...kept };
+}
+
+/** Human-readable selector summary for conflict diffs and display. */
+export function formatTriggerOn(trigger: Trigger): string {
+  const fields = selectedFields(trigger);
+  return fields.length === 0 ? 'any' : fields.join(', ');
 }
 
 /** The trigger with its machine changed; an empty name is no machine at all. */

@@ -78,17 +78,112 @@ impl std::fmt::Display for TriggerField {
     }
 }
 
+/// Why a trigger's `on` selector is invalid.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum TriggerOnProblem {
+    #[error("`on` list is empty; omit `on` for every text or name at least one field")]
+    EmptyList,
+    #[error(
+        "`any` cannot be combined with other fields in an `on` list; use `on: any` or omit `on`"
+    )]
+    AnyInList,
+    #[error("`on` list names `{field}` more than once")]
+    DuplicateField { field: TriggerField },
+}
+
+/// Which text or texts a trigger's pattern is matched against.
+///
+/// A single field serializes as a scalar (`on: user_message`) and multiple
+/// fields serialize as a list (`on: [user_message, agent_message]`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TriggerOn {
+    One(TriggerField),
+    Many(Vec<TriggerField>),
+}
+
+impl TriggerOn {
+    /// Check that this selector obeys the store's rules: a list must be
+    /// non-empty, must not contain `any`, and must not name a field twice.
+    pub fn validate(&self) -> Result<(), TriggerOnProblem> {
+        let TriggerOn::Many(fields) = self else {
+            return Ok(());
+        };
+        if fields.is_empty() {
+            return Err(TriggerOnProblem::EmptyList);
+        }
+        let mut seen = [false; TriggerField::COUNT];
+        for field in fields {
+            let Some(position) = field.index() else {
+                return Err(TriggerOnProblem::AnyInList);
+            };
+            if seen[position] {
+                return Err(TriggerOnProblem::DuplicateField { field: *field });
+            }
+            seen[position] = true;
+        }
+        Ok(())
+    }
+
+    /// The concrete fields this selector targets, in order and without
+    /// duplicates.
+    pub fn target_fields(&self) -> Vec<TriggerField> {
+        match self {
+            TriggerOn::One(TriggerField::Any) => TriggerField::ALL.to_vec(),
+            TriggerOn::One(field) => vec![*field],
+            TriggerOn::Many(fields) => {
+                let mut seen = [false; TriggerField::COUNT];
+                let mut targets = Vec::with_capacity(fields.len());
+                for field in fields {
+                    let Some(position) = field.index() else {
+                        continue;
+                    };
+                    if !seen[position] {
+                        seen[position] = true;
+                        targets.push(*field);
+                    }
+                }
+                targets
+            }
+        }
+    }
+}
+
+impl From<TriggerField> for TriggerOn {
+    fn from(field: TriggerField) -> Self {
+        TriggerOn::One(field)
+    }
+}
+
+impl std::fmt::Display for TriggerOn {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TriggerOn::One(field) => formatter.write_str(field.as_str()),
+            TriggerOn::Many(fields) => {
+                formatter.write_str("[")?;
+                for (index, field) in fields.iter().enumerate() {
+                    if index > 0 {
+                        formatter.write_str(", ")?;
+                    }
+                    formatter.write_str(field.as_str())?;
+                }
+                formatter.write_str("]")
+            }
+        }
+    }
+}
+
 /// One regex that turns its scope on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Trigger {
-    /// The string the pattern is matched against, or absent for
+    /// The string or strings the pattern is matched against, or absent for
     /// [`TriggerField::Any`], which is every text the hook sees.
     ///
     /// An `Option` rather than a defaulted field, so that a file that says
     /// nothing about `on` is written back saying nothing about it, and one that
     /// spells `on: any` out keeps the line its author wrote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub on: Option<TriggerField>,
+    pub on: Option<TriggerOn>,
     /// A regex in the syntax of the `regex` crate.
     pub pattern: String,
     /// Restricts the trigger to one machine: the trigger fires when the session
@@ -99,9 +194,26 @@ pub struct Trigger {
 }
 
 impl Trigger {
-    /// The field this trigger matches on: `any` when the file does not say.
-    pub fn field(&self) -> TriggerField {
-        self.on.unwrap_or(TriggerField::Any)
+    /// Validate this trigger's `on` selector.
+    pub fn validate_on(&self) -> Result<(), TriggerOnProblem> {
+        match &self.on {
+            None => Ok(()),
+            Some(on) => on.validate(),
+        }
+    }
+
+    /// The selector this trigger matches on: `any` when the file does not say.
+    pub fn selector(&self) -> TriggerOn {
+        self.on.clone().unwrap_or(TriggerOn::One(TriggerField::Any))
+    }
+
+    /// The concrete fields this trigger matches against: all of
+    /// [`TriggerField::ALL`] when `on` is absent or `any`.
+    pub fn target_fields(&self) -> Vec<TriggerField> {
+        match &self.on {
+            None => TriggerField::ALL.to_vec(),
+            Some(on) => on.target_fields(),
+        }
     }
 }
 
@@ -197,10 +309,11 @@ mod tests {
                 yaml_serde::from_str(&format!("on: {name}\npattern: /x\nmachine: alpha\n"))
                     .unwrap_or_else(|error| panic!("`on: {name}` must parse, got {error}"));
             assert_eq!(
-                trigger.field(),
-                expected,
+                trigger.selector(),
+                TriggerOn::One(expected),
                 "`on: {name}` parsed as another field"
             );
+            assert_eq!(trigger.target_fields(), vec![expected]);
             assert_eq!(trigger.machine.as_deref(), Some("alpha"));
             assert!(
                 yaml_serde::to_string(&trigger).unwrap().contains(name),
@@ -222,9 +335,14 @@ mod tests {
         let scope = ScopeDocument::parse(text.as_bytes()).expect("a trigger may omit `on`");
 
         assert_eq!(
-            scope.triggers[0].field(),
-            TriggerField::Any,
+            scope.triggers[0].selector(),
+            TriggerOn::One(TriggerField::Any),
             "a trigger without `on` must match every text the hook sees"
+        );
+        assert_eq!(
+            scope.triggers[0].target_fields(),
+            TriggerField::ALL.to_vec(),
+            "a trigger without `on` must target every concrete field"
         );
 
         let rendered = scope.render().expect("the scope renders");
@@ -236,6 +354,61 @@ mod tests {
             ScopeDocument::parse(rendered.as_bytes()).expect("the rendered scope parses"),
             scope,
             "rendering and parsing again must give the same scope, got {rendered:?}"
+        );
+    }
+
+    /// Detects a list selector failing to parse, losing its fields, or changing
+    /// shape when written back.
+    #[test]
+    fn a_trigger_with_multiple_fields_parses_and_round_trips() {
+        let text = "id: widgets\ntriggers:\n- on:\n  - user_message\n  - agent_message\n  pattern: '\\bwidgets?\\b'\n";
+        let scope =
+            ScopeDocument::parse(text.as_bytes()).expect("a trigger may name a list of fields");
+
+        assert_eq!(
+            scope.triggers[0].on,
+            Some(TriggerOn::Many(vec![
+                TriggerField::UserMessage,
+                TriggerField::AgentMessage,
+            ]))
+        );
+        assert_eq!(scope.triggers[0].validate_on(), Ok(()));
+        assert_eq!(
+            scope.triggers[0].target_fields(),
+            vec![TriggerField::UserMessage, TriggerField::AgentMessage]
+        );
+
+        let rendered = scope.render().expect("the scope renders");
+        assert_eq!(
+            ScopeDocument::parse(rendered.as_bytes()).expect("the rendered scope parses"),
+            scope,
+            "rendering and parsing again must preserve the list selector, got {rendered:?}"
+        );
+    }
+
+    /// Detects invalid `on` list selectors slipping past validation: an empty
+    /// list would match nothing silently, `any` inside a list is contradictory,
+    /// and duplicate fields would compile redundant patterns into one field.
+    #[test]
+    fn invalid_trigger_on_lists_are_rejected_by_validation() {
+        assert_eq!(
+            TriggerOn::Many(vec![]).validate(),
+            Err(TriggerOnProblem::EmptyList)
+        );
+        assert_eq!(
+            TriggerOn::Many(vec![TriggerField::UserMessage, TriggerField::Any]).validate(),
+            Err(TriggerOnProblem::AnyInList)
+        );
+        assert_eq!(
+            TriggerOn::Many(vec![TriggerField::ToolInput, TriggerField::ToolInput]).validate(),
+            Err(TriggerOnProblem::DuplicateField {
+                field: TriggerField::ToolInput,
+            })
+        );
+        assert_eq!(TriggerOn::One(TriggerField::Any).validate(), Ok(()));
+        assert_eq!(
+            TriggerOn::Many(vec![TriggerField::UserMessage, TriggerField::AgentMessage]).validate(),
+            Ok(())
         );
     }
 

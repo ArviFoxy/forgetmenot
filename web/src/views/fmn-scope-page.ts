@@ -4,7 +4,7 @@ import type { Forget, MemorySummary, ScopeDoc, ScopeRow, Trigger, ValidationErro
 import { PageElement, gate } from '../lib/element';
 import { Resource } from '../lib/resource';
 import { frontendAuthor } from '../model/author';
-import { fieldOf, parseIdList } from '../model/triggers';
+import { formatTriggerOn, parseIdList } from '../model/triggers';
 import { announceStoreChange, navigate, onStoreChange } from '../navigation';
 import { takeDeleteIntent } from '../intent';
 import { paths } from '../routes';
@@ -89,7 +89,7 @@ function scopeText(scope: {
   ];
   for (const trigger of scope.triggers) {
     lines.push(
-      `trigger: ${fieldOf(trigger)} ${trigger.pattern}${trigger.machine ? ` @${trigger.machine}` : ''}`,
+      `trigger: ${formatTriggerOn(trigger)} ${trigger.pattern}${trigger.machine ? ` @${trigger.machine}` : ''}`,
     );
   }
   return lines.join('\n');

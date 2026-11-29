@@ -15,7 +15,7 @@ use serde::Deserialize;
 use crate::context::ContextKey;
 use crate::stats::activations::Order;
 use crate::store::memory::MemorySource;
-use crate::store::scope::{Forget, Trigger, TriggerField};
+use crate::store::scope::{Forget, Trigger, TriggerField, TriggerOn};
 
 /// Who a memory came from.
 ///
@@ -299,15 +299,39 @@ impl From<RequestedTriggerField> for TriggerField {
     }
 }
 
+/// Which text or texts a trigger's pattern is matched against: one field name
+/// (or `any`), or a non-empty list of distinct concrete field names.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum RequestedTriggerOn {
+    /// One field name, or `any` for every text the hook sees.
+    One(RequestedTriggerField),
+    /// Several distinct concrete field names (cannot be empty or include `any`).
+    Many(Vec<RequestedTriggerField>),
+}
+
+impl From<RequestedTriggerOn> for TriggerOn {
+    fn from(on: RequestedTriggerOn) -> Self {
+        match on {
+            RequestedTriggerOn::One(field) => TriggerOn::One(field.into()),
+            RequestedTriggerOn::Many(fields) => {
+                TriggerOn::Many(fields.into_iter().map(Into::into).collect())
+            }
+        }
+    }
+}
+
 /// One regex that turns a scope on.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 pub struct RequestedTrigger {
-    /// The text this trigger is matched against: `user_message`,
-    /// `assistant_message`, `agent_message`, `tool_name`, `tool_input`, `tool_result`,
-    /// `shell_directory`, `session_directory` or `any`. Leave it out to match
-    /// every one of them, which is what `any` means.
+    /// The text or texts this trigger is matched against: one of `user_message`,
+    /// `assistant_message`, `agent_message`, `tool_name`, `tool_input`,
+    /// `tool_result`, `shell_directory`, `session_directory` or `any`, or a
+    /// non-empty list of distinct concrete field names such as
+    /// `["user_message", "agent_message"]`. Leave it out to match every text,
+    /// which is what `any` means.
     #[serde(default)]
-    pub on: Option<RequestedTriggerField>,
+    pub on: Option<RequestedTriggerOn>,
     /// The pattern, in the syntax of Rust's `regex` crate. A pattern that does
     /// not compile is refused and nothing is written.
     pub pattern: String,

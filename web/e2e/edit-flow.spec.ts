@@ -326,7 +326,8 @@ test('a trigger created in the UI is written with an on line it was never given'
   await page.getByRole('button', { name: 'Add trigger' }).click();
 
   const row = page.locator('fmn-trigger-table .editable-row:not(.editable-head):not(.editable-add)').first();
-  await expect(row.locator('sl-select')).toHaveJSProperty('value', 'any');
+  await expect(row.locator('sl-select')).toHaveJSProperty('value', []);
+  await expect(row.locator('sl-select')).toHaveAttribute('placeholder', 'any');
   await row.locator('sl-input.pattern input').fill('\\bprobe\\b');
   await page.locator('.commit-bar input').fill(`add the ${id} scope`);
   await page.getByRole('button', { name: 'Create', exact: true }).click();
@@ -338,7 +339,39 @@ test('a trigger created in the UI is written with an on line it was never given'
   expect(scope.triggers).toEqual([{ pattern: '\\bprobe\\b' }]);
   await expect(
     page.locator('fmn-trigger-table .editable-row sl-select').first(),
-  ).toHaveJSProperty('value', 'any');
+  ).toHaveJSProperty('value', []);
+});
+
+test('a trigger created with multiple fields writes a list and round-trips in the UI', async ({
+  page,
+}) => {
+  const id = `multi-field-${Date.now()}`;
+  await page.goto('/scopes/new');
+  await page.getByRole('textbox', { name: 'Id', exact: true }).fill(id);
+  await page.getByRole('button', { name: 'Add trigger' }).click();
+
+  const row = page.locator('fmn-trigger-table .editable-row:not(.editable-head):not(.editable-add)').first();
+  const select = row.locator('sl-select');
+  await select.click();
+  await page.locator('sl-option[value="user_message"]').click();
+  await page.locator('sl-option[value="agent_message"]').click();
+  await page.keyboard.press('Escape');
+  await expect(select).toHaveJSProperty('value', ['user_message', 'agent_message']);
+
+  await row.locator('sl-input.pattern input').fill('\\bmulti\\b');
+  await page.locator('.commit-bar input').fill(`add ${id} multi-field trigger`);
+  await page.getByRole('button', { name: 'Create', exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`/scopes/${id}$`));
+
+  const scope = (await (await page.request.get(`/api/scopes/${id}`)).json()) as {
+    triggers: Record<string, unknown>[];
+  };
+  expect(scope.triggers).toEqual([
+    { on: ['user_message', 'agent_message'], pattern: '\\bmulti\\b' },
+  ]);
+  await expect(
+    page.locator('fmn-trigger-table .editable-row sl-select').first(),
+  ).toHaveJSProperty('value', ['user_message', 'agent_message']);
 });
 
 test('a pattern that is not a regex is accepted without a word about it', async ({ page }) => {

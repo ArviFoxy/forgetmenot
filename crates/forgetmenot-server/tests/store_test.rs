@@ -1079,6 +1079,35 @@ fn introduced_errors_reports_only_errors_added_relative_to_base() {
     );
 }
 
+/// Detects invalid `on` list selectors passing store validation or preventing
+/// valid triggers in the same store from loading.
+#[test]
+fn invalid_trigger_on_lists_are_reported_while_valid_triggers_still_load() {
+    let store = store_with(&[(
+        "scopes/widgets.yaml",
+        b"id: widgets\ntriggers:\n  - on: []\n    pattern: '\\bempty\\b'\n  - on: [user_message, any]\n    pattern: '\\bmixed\\b'\n  - on: [tool_input, tool_input]\n    pattern: '\\bdup\\b'\n  - on: [user_message, agent_message]\n    pattern: '\\bwidget\\b'\n",
+    )]);
+    let catalog = store.catalog();
+    let report = validate(&catalog);
+
+    let selector_errors: Vec<_> = report
+        .errors()
+        .iter()
+        .filter(|error| matches!(error, ValidationError::InvalidTriggerSelector { .. }))
+        .collect();
+    assert_eq!(
+        selector_errors.len(),
+        3,
+        "must report empty, any-in-list, and duplicate selectors, got {:#?}",
+        report.errors()
+    );
+    assert_eq!(
+        catalog.triggers().len(),
+        1,
+        "only the one valid multi-field trigger should be compiled into the index"
+    );
+}
+
 /// Detects a session memory filed under a scope other than its own session's.
 #[test]
 fn a_session_memory_in_another_sessions_scope_is_reported() {

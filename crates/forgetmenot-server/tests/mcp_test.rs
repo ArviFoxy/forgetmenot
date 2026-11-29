@@ -512,6 +512,62 @@ fn a_scope_created_through_mcp_fires_at_the_next_matching_prompt_and_delivers_it
     );
 }
 
+/// Detects MCP `scope_put` refusing valid multi-field `on` lists or accepting
+/// invalid ones (`[]`, `["any", ...]`, duplicates).
+#[test]
+fn scope_put_supports_multi_field_trigger_lists_and_rejects_invalid_lists() {
+    let server = TestServer::start(example_store_files(), |_| {});
+    let session = server.mcp();
+    let session_key = "alpha/session-9";
+
+    for bad_on in [
+        json!([]),
+        json!(["user_message", "any"]),
+        json!(["user_message", "user_message"]),
+    ] {
+        let rejected = session.call(
+            "scope_put",
+            json!({
+                "session_key": session_key,
+                "id": NEW_SCOPE,
+                "implies": [],
+                "triggers": [{ "on": bad_on, "pattern": "\\blathe\\b" }],
+                "commit_title": "attempt invalid multi-field trigger",
+            }),
+        );
+        assert_eq!(
+            rejected.is_error,
+            Some(true),
+            "invalid `on` selector {bad_on} must be refused, got {}",
+            tool_text(&rejected)
+        );
+    }
+
+    let written = session.call(
+        "scope_put",
+        json!({
+            "session_key": session_key,
+            "id": NEW_SCOPE,
+            "implies": [],
+            "triggers": [{ "on": ["user_message", "agent_message"], "pattern": "\\blathe\\b" }],
+            "commit_title": "add multi-field trigger for lathe",
+        }),
+    );
+    assert_ne!(
+        written.is_error,
+        Some(true),
+        "valid multi-field `on` selector must be accepted, got {}",
+        tool_text(&written)
+    );
+
+    let read = tool_json(&session.call("scope_get", json!({ "id": NEW_SCOPE })));
+    assert_eq!(
+        read["triggers"],
+        json!([{ "on": ["user_message", "agent_message"], "pattern": "\\blathe\\b" }]),
+        "scope_get must return the multi-field selector verbatim, got {read}"
+    );
+}
+
 /// Detects a create at an id that already has a file being written anyway: a
 /// scope somebody else defined would be replaced whole, triggers and implies and
 /// all, by a caller that never read it. The refusal has to name the version the

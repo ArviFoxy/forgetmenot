@@ -1,35 +1,65 @@
 import { expect, test, vi } from 'vitest';
 import type { Trigger } from '../src/api/types';
 import { PatternChecker } from '../src/model/patternCheck';
-import { fieldOf, triggerFieldChoices, withField, withMachine } from '../src/model/triggers';
+import {
+  formatTriggerOn,
+  selectedFields,
+  triggerFieldChoices,
+  triggerFields,
+  withFields,
+  withMachine,
+} from '../src/model/triggers';
 
 // The source of these expectations is the store's own rule for triggers: a trigger
-// without `on` matches every text, `machine` is a plain condition alongside the
-// pattern on every trigger, and a pattern is a regex the server compiles.
+// without `on` matches every text, a single field writes a scalar `on`, multiple
+// fields write a list `on`, `machine` is a plain condition alongside the pattern
+// on every trigger, and a pattern is a regex the server compiles.
 
 test('the field list leaves out any, or offers it somewhere other than first', () => {
   expect(triggerFieldChoices[0]).toBe('any');
   expect(triggerFieldChoices).toContain('shell_directory');
   expect(triggerFieldChoices).toContain('session_directory');
+  expect(triggerFields).not.toContain('any');
 });
 
-test('a trigger without a field means something other than any', () => {
-  expect(fieldOf({ pattern: 'rocket' })).toBe('any');
-  expect(fieldOf({ on: 'tool_input', pattern: 'rocket' })).toBe('tool_input');
+test('selectedFields normalises omitted, scalar, and list selectors', () => {
+  expect(selectedFields({ pattern: 'rocket' })).toEqual([]);
+  expect(selectedFields({ on: 'any', pattern: 'rocket' })).toEqual([]);
+  expect(selectedFields({ on: 'tool_input', pattern: 'rocket' })).toEqual(['tool_input']);
+  expect(selectedFields({ on: ['user_message', 'agent_message'], pattern: 'rocket' })).toEqual([
+    'user_message',
+    'agent_message',
+  ]);
 });
 
-test('choosing any writes an on line anyway', () => {
+test('choosing zero fields omits on, one writes scalar, and two or more write a list', () => {
   const narrowed: Trigger = { on: 'user_message', pattern: 'rocket' };
-  expect(withField(narrowed, 'any')).toEqual({ pattern: 'rocket' });
-  expect(Object.keys(withField(narrowed, 'any'))).not.toContain('on');
+  expect(withFields(narrowed, [])).toEqual({ pattern: 'rocket' });
+  expect(Object.keys(withFields(narrowed, []))).not.toContain('on');
+
+  const anywhere: Trigger = { pattern: 'rocket', machine: 'alpha' };
+  for (const field of triggerFields) {
+    expect(withFields(anywhere, [field])).toEqual({ on: field, pattern: 'rocket', machine: 'alpha' });
+  }
+  expect(withFields(anywhere, ['user_message', 'agent_message'])).toEqual({
+    on: ['user_message', 'agent_message'],
+    pattern: 'rocket',
+    machine: 'alpha',
+  });
+  expect(withFields(anywhere, ['user_message', 'user_message', 'any'])).toEqual({
+    on: 'user_message',
+    pattern: 'rocket',
+    machine: 'alpha',
+  });
+  expect(withFields(anywhere, [])).toEqual({ pattern: 'rocket', machine: 'alpha' });
 });
 
-test('choosing a field loses the pattern, or drops the machine the trigger names', () => {
-  const anywhere: Trigger = { pattern: 'rocket', machine: 'alpha' };
-  for (const field of triggerFieldChoices.filter((name) => name !== 'any')) {
-    expect(withField(anywhere, field)).toEqual({ on: field, pattern: 'rocket', machine: 'alpha' });
-  }
-  expect(withField(anywhere, 'any')).toEqual({ pattern: 'rocket', machine: 'alpha' });
+test('formatTriggerOn shows any, one field, or a comma-separated list', () => {
+  expect(formatTriggerOn({ pattern: 'rocket' })).toBe('any');
+  expect(formatTriggerOn({ on: 'tool_input', pattern: 'rocket' })).toBe('tool_input');
+  expect(formatTriggerOn({ on: ['user_message', 'agent_message'], pattern: 'rocket' })).toBe(
+    'user_message, agent_message',
+  );
 });
 
 test('a machine cannot be set from a padded name, or cleared', () => {

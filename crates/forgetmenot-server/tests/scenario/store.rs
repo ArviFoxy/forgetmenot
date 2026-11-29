@@ -223,7 +223,7 @@ impl ScopeBuilder {
     /// Turn this scope on wherever `pattern` matches the text of `field`.
     pub fn trigger(&mut self, field: Field, pattern: &str) -> &mut Self {
         self.document.triggers.push(Trigger {
-            on: Some(field),
+            on: Some(field.into()),
             pattern: pattern.to_string(),
             machine: None,
         });
@@ -233,7 +233,7 @@ impl ScopeBuilder {
     /// The same, but only for sessions running on `machine`.
     pub fn trigger_on_machine(&mut self, field: Field, pattern: &str, machine: &str) -> &mut Self {
         self.document.triggers.push(Trigger {
-            on: Some(field),
+            on: Some(field.into()),
             pattern: pattern.to_string(),
             machine: Some(machine.to_string()),
         });

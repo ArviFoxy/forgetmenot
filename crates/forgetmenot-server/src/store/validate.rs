@@ -6,7 +6,7 @@
 
 use super::catalog::Catalog;
 use super::memory::MemoryDocument;
-use super::scope::{ScopeDocument, TriggerField};
+use super::scope::{ScopeDocument, TriggerOn, TriggerOnProblem};
 use super::settings::SettingType;
 use super::{MemoryId, ScopeId, is_valid_scope_file_id};
 
@@ -45,13 +45,21 @@ pub enum ValidationError {
     )]
     ZeroForgetTokens { path: String, scope: ScopeId },
 
-    #[error("trigger on {field} has a pattern that does not compile: {message}")]
+    #[error("trigger on {on} has a pattern that does not compile: {message}")]
     InvalidTriggerPattern {
         path: String,
         scope: ScopeId,
-        field: TriggerField,
+        on: TriggerOn,
         pattern: String,
         message: String,
+    },
+
+    #[error("trigger for pattern `{pattern}` has an invalid `on` selector: {problem}")]
+    InvalidTriggerSelector {
+        path: String,
+        scope: ScopeId,
+        pattern: String,
+        problem: TriggerOnProblem,
     },
 
     #[error("declares the name `{declared}` but its file stem is `{expected}`")]
@@ -102,6 +110,7 @@ impl ValidationError {
             | ValidationError::EmptyScopeMessage { path, .. }
             | ValidationError::ZeroForgetTokens { path, .. }
             | ValidationError::InvalidTriggerPattern { path, .. }
+            | ValidationError::InvalidTriggerSelector { path, .. }
             | ValidationError::MemoryNameMismatch { path, .. }
             | ValidationError::UnknownScope { path, .. }
             | ValidationError::DuplicateMemoryId { path, .. }
@@ -390,11 +399,19 @@ fn validate_scope_document(
         }
     }
     for trigger in &document.triggers {
+        if let Err(problem) = trigger.validate_on() {
+            report.push(ValidationError::InvalidTriggerSelector {
+                path: path.to_string(),
+                scope: id.clone(),
+                pattern: trigger.pattern.clone(),
+                problem,
+            });
+        }
         if let Err(error) = regex::Regex::new(&trigger.pattern) {
             report.push(ValidationError::InvalidTriggerPattern {
                 path: path.to_string(),
                 scope: id.clone(),
-                field: trigger.field(),
+                on: trigger.selector(),
                 pattern: trigger.pattern.clone(),
                 message: error.to_string(),
             });

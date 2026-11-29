@@ -907,13 +907,16 @@ h3 {
   background-color: var(--fmn-bg);
 }
 
-/* The caret of a select belongs to the moment the row can be changed. */
-.editable-table .cell-control::part(expand-icon) {
+/* The caret and clear button of a select belong to the moment the row can be changed. */
+.editable-table .cell-control::part(expand-icon),
+.editable-table .cell-control::part(clear-button) {
   opacity: 0;
 }
 
 .editable-row:hover .cell-control::part(expand-icon),
-.editable-row:focus-within .cell-control::part(expand-icon) {
+.editable-row:focus-within .cell-control::part(expand-icon),
+.editable-row:hover .cell-control::part(clear-button),
+.editable-row:focus-within .cell-control::part(clear-button) {
   opacity: 1;
 }
 

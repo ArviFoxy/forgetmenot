@@ -79,9 +79,15 @@ export interface MemoryDoc {
   last_commit: Commit | null;
 }
 
+/**
+ * Which text or texts a trigger matches: a single field name (or `any`), or a
+ * non-empty list of distinct concrete field names.
+ */
+export type TriggerOn = TriggerField | TriggerField[];
+
 export interface Trigger {
   /** Absent means `any`: a file that says nothing about `on` is written back the same. */
-  on?: TriggerField;
+  on?: TriggerOn;
   pattern: string;
   /** The trigger fires only on this machine; absent means every machine. */
   machine?: string;

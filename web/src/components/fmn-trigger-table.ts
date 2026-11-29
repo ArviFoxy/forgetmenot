@@ -2,11 +2,12 @@
 // triggers are shown: a scope's page and a scope being created.
 
 import { html, nothing, type TemplateResult, type PropertyDeclarations } from 'lit';
+import type SlSelect from '@shoelace-style/shoelace/dist/components/select/select.js';
 import { api } from '../api/client';
 import type { Trigger, TriggerField } from '../api/types';
 import { PageElement } from '../lib/element';
 import { PatternChecker } from '../model/patternCheck';
-import { fieldOf, triggerFieldChoices, withField, withMachine } from '../model/triggers';
+import { selectedFields, triggerFields, withFields, withMachine } from '../model/triggers';
 import './fmn-editable-table';
 import './fmn-machine';
 import type { EditableColumn, RowEvent } from './fmn-editable-table';
@@ -47,16 +48,27 @@ export class FmnTriggerTable extends PageElement {
     return [
       {
         label: 'Field',
-        width: 'minmax(0, 12rem)',
+        width: 'minmax(0, 14rem)',
         cell: (trigger, index) => html`<sl-select
           size="small"
-          class="cell-control"
-          value=${fieldOf(trigger)}
+          class="cell-control trigger-fields"
+          multiple
+          clearable
+          placeholder="any"
+          max-options-visible="0"
+          .value=${selectedFields(trigger)}
           hoist
-          @sl-change=${(event: Event) =>
-            this.replace(index, withField(trigger, (event.target as HTMLInputElement).value as TriggerField))}
+          @sl-change=${(event: Event) => {
+            const raw = (event.target as SlSelect).value;
+            const chosen = Array.isArray(raw)
+              ? (raw as TriggerField[])
+              : raw === ''
+                ? []
+                : [raw as TriggerField];
+            this.replace(index, withFields(trigger, chosen));
+          }}
         >
-          ${triggerFieldChoices.map((name) => html`<sl-option value=${name}>${name}</sl-option>`)}
+          ${triggerFields.map((name) => html`<sl-option value=${name}>${name}</sl-option>`)}
         </sl-select>`,
       },
       {
