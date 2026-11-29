@@ -13,6 +13,7 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{ToSql, params_from_iter};
 use serde::Serialize;
 
+use super::activations::{Order, PAGE_LIMIT_DEFAULT, PAGE_LIMIT_MAX};
 use super::{StatsError, StatsReader};
 use crate::context::{ContextKey, MAIN_AGENT};
 
@@ -515,6 +516,487 @@ impl StatsReader {
             collected.push(row.map_err(|source| self.failed(source))?);
         }
         Ok(collected)
+    }
+}
+
+/// Parameters for reading one keyset-paginated slice of a raw statistics log
+/// table.
+#[derive(Clone, Debug)]
+pub struct LogQuery {
+    pub filter: Filter,
+    /// Optional memory id filter (honoured by `deliveries` and `tool_calls`).
+    pub memory: Option<String>,
+    pub order: Order,
+    /// Rows per page, clamped to `1..=PAGE_LIMIT_MAX` on paginated queries.
+    pub limit: usize,
+    /// Only rows with an id strictly below this cursor (used with `Newest`).
+    pub before: Option<i64>,
+    /// Only rows with an id strictly above this cursor (used with `Oldest`).
+    pub after: Option<i64>,
+}
+
+impl Default for LogQuery {
+    fn default() -> Self {
+        Self {
+            filter: Filter::default(),
+            memory: None,
+            order: Order::default(),
+            limit: PAGE_LIMIT_DEFAULT,
+            before: None,
+            after: None,
+        }
+    }
+}
+
+/// One keyset-paginated page of raw log rows.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct LogPage<T> {
+    pub entries: Vec<T>,
+    /// Cursor for the next page when more rows follow (`before` when reading
+    /// newest first, `after` when reading oldest first).
+    pub next: Option<i64>,
+}
+
+/// One row of the `hook_events` table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HookEventLogRow {
+    pub id: i64,
+    pub ts: String,
+    pub session_key: String,
+    pub event: String,
+    pub context_tokens: Option<u64>,
+    pub latency_us: u64,
+    pub decision: String,
+    pub answer_chars: u64,
+}
+
+/// One row of the `trigger_fires` table, enriched with its parent event fields.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TriggerFireLogRow {
+    pub id: i64,
+    pub event_id: i64,
+    pub ts: String,
+    pub session_key: String,
+    pub event: String,
+    pub decision: String,
+    pub scope_id: String,
+    pub field: String,
+    pub pattern: String,
+    pub activated_new: bool,
+}
+
+/// One row of the `deliveries` table, enriched with its parent event fields.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DeliveryLogRow {
+    pub id: i64,
+    pub event_id: i64,
+    pub ts: String,
+    pub session_key: String,
+    pub event: String,
+    pub memory: String,
+    pub form: String,
+    pub reason: String,
+    pub scope: Option<String>,
+    pub chars: u64,
+    pub bytes: u64,
+}
+
+/// One row of the `tool_calls` table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ToolCallLogRow {
+    pub id: i64,
+    pub ts: String,
+    pub tool: String,
+    pub session_key: String,
+    pub memory: Option<String>,
+    pub scope: Option<String>,
+    pub ok: bool,
+}
+
+/// Format a hook-event row's `(machine, session_id, agent)` triple as the
+/// canonical context key.
+fn row_context_key(row: &rusqlite::Row<'_>, machine_col: usize) -> rusqlite::Result<String> {
+    Ok(ContextKey::subagent(
+        row.get::<_, String>(machine_col)?,
+        row.get::<_, String>(machine_col + 1)?,
+        row.get::<_, String>(machine_col + 2)?,
+    )
+    .to_string())
+}
+
+/// Append window, context/subagent, and keyset cursor conditions for a query
+/// over `hook_events` (or a table joined to it).
+fn push_hook_log_conditions(
+    query: &LogQuery,
+    id_column: &str,
+    conditions: &mut Vec<String>,
+    values: &mut Vec<SqlValue>,
+) {
+    query
+        .filter
+        .push_window(conditions, values, "hook_events.ts");
+    if let Some(session) = &query.filter.session {
+        conditions.push("hook_events.machine = ? AND hook_events.session_id = ?".to_string());
+        values.push(SqlValue::Text(session.machine.clone()));
+        values.push(SqlValue::Text(session.session_id.clone()));
+        if session.is_subagent() || !query.filter.include_subagents {
+            conditions.push("hook_events.agent = ?".to_string());
+            values.push(SqlValue::Text(session.agent.clone()));
+        }
+    } else if !query.filter.include_subagents {
+        conditions.push("hook_events.agent = ?".to_string());
+        values.push(SqlValue::Text(MAIN_AGENT.to_string()));
+    }
+    push_cursor_conditions(query, id_column, conditions, values);
+}
+
+fn push_cursor_conditions(
+    query: &LogQuery,
+    id_column: &str,
+    conditions: &mut Vec<String>,
+    values: &mut Vec<SqlValue>,
+) {
+    if let Some(before) = query.before {
+        conditions.push(format!("{id_column} < ?"));
+        values.push(SqlValue::Integer(before));
+    }
+    if let Some(after) = query.after {
+        conditions.push(format!("{id_column} > ?"));
+        values.push(SqlValue::Integer(after));
+    }
+}
+
+fn order_direction(order: Order) -> &'static str {
+    match order {
+        Order::Oldest => "ASC",
+        Order::Newest => "DESC",
+    }
+}
+
+fn finish_page<T>(mut entries: Vec<T>, limit: usize, id_of: impl Fn(&T) -> i64) -> LogPage<T> {
+    let next = if entries.len() > limit {
+        entries.truncate(limit);
+        entries.last().map(id_of)
+    } else {
+        None
+    };
+    LogPage { entries, next }
+}
+
+impl StatsReader {
+    /// One keyset-paginated page of `hook_events`.
+    pub fn hook_events_log(
+        &self,
+        query: &LogQuery,
+    ) -> Result<LogPage<HookEventLogRow>, StatsError> {
+        self.hook_events_log_capped(query, PAGE_LIMIT_MAX)
+    }
+
+    /// One oldest-first batch of `hook_events` for streaming export.
+    pub fn hook_events_batch(
+        &self,
+        filter: &Filter,
+        after_id: Option<i64>,
+        batch_size: usize,
+    ) -> Result<Vec<HookEventLogRow>, StatsError> {
+        let cap = batch_size.max(1);
+        let query = LogQuery {
+            filter: filter.clone(),
+            memory: None,
+            order: Order::Oldest,
+            limit: cap,
+            before: None,
+            after: after_id,
+        };
+        Ok(self.hook_events_log_capped(&query, cap)?.entries)
+    }
+
+    fn hook_events_log_capped(
+        &self,
+        query: &LogQuery,
+        max_limit: usize,
+    ) -> Result<LogPage<HookEventLogRow>, StatsError> {
+        let mut conditions = Vec::new();
+        let mut values = Vec::new();
+        push_hook_log_conditions(query, "hook_events.id", &mut conditions, &mut values);
+        let clause = where_of(&conditions);
+        let direction = order_direction(query.order);
+        let limit = query.limit.clamp(1, max_limit);
+        values.push(SqlValue::Integer(limit as i64 + 1));
+        let entries = self.rows(
+            &format!(
+                "SELECT hook_events.id, hook_events.ts,
+                        hook_events.machine, hook_events.session_id, hook_events.agent,
+                        hook_events.event, hook_events.context_tokens,
+                        hook_events.latency_us, hook_events.decision,
+                        coalesce(hook_events.answer_chars, 0)
+                 FROM hook_events{clause}
+                 ORDER BY hook_events.id {direction} LIMIT ?"
+            ),
+            &parameters(&values),
+            |row| {
+                Ok(HookEventLogRow {
+                    id: row.get(0)?,
+                    ts: row.get(1)?,
+                    session_key: row_context_key(row, 2)?,
+                    event: row.get(5)?,
+                    context_tokens: row
+                        .get::<_, Option<i64>>(6)?
+                        .map(|tokens| tokens.max(0) as u64),
+                    latency_us: row.get::<_, i64>(7)?.max(0) as u64,
+                    decision: row.get(8)?,
+                    answer_chars: row.get::<_, i64>(9)?.max(0) as u64,
+                })
+            },
+        )?;
+        Ok(finish_page(entries, limit, |row| row.id))
+    }
+
+    /// One keyset-paginated page of `trigger_fires`.
+    pub fn trigger_fires_log(
+        &self,
+        query: &LogQuery,
+    ) -> Result<LogPage<TriggerFireLogRow>, StatsError> {
+        self.trigger_fires_log_capped(query, PAGE_LIMIT_MAX)
+    }
+
+    /// One oldest-first batch of `trigger_fires` for streaming export.
+    pub fn trigger_fires_batch(
+        &self,
+        filter: &Filter,
+        after_id: Option<i64>,
+        batch_size: usize,
+    ) -> Result<Vec<TriggerFireLogRow>, StatsError> {
+        let cap = batch_size.max(1);
+        let query = LogQuery {
+            filter: filter.clone(),
+            memory: None,
+            order: Order::Oldest,
+            limit: cap,
+            before: None,
+            after: after_id,
+        };
+        Ok(self.trigger_fires_log_capped(&query, cap)?.entries)
+    }
+
+    fn trigger_fires_log_capped(
+        &self,
+        query: &LogQuery,
+        max_limit: usize,
+    ) -> Result<LogPage<TriggerFireLogRow>, StatsError> {
+        let mut conditions = Vec::new();
+        let mut values = Vec::new();
+        push_hook_log_conditions(query, "trigger_fires.rowid", &mut conditions, &mut values);
+        if let Some(scope) = &query.filter.scope {
+            conditions.push("trigger_fires.scope_id = ?".to_string());
+            values.push(SqlValue::Text(scope.clone()));
+        }
+        let clause = where_of(&conditions);
+        let direction = order_direction(query.order);
+        let limit = query.limit.clamp(1, max_limit);
+        values.push(SqlValue::Integer(limit as i64 + 1));
+        let entries = self.rows(
+            &format!(
+                "SELECT trigger_fires.rowid, trigger_fires.event_id, hook_events.ts,
+                        hook_events.machine, hook_events.session_id, hook_events.agent,
+                        hook_events.event, hook_events.decision,
+                        trigger_fires.scope_id, trigger_fires.field,
+                        trigger_fires.pattern, trigger_fires.activated_new
+                 FROM trigger_fires
+                 JOIN hook_events ON hook_events.id = trigger_fires.event_id{clause}
+                 ORDER BY trigger_fires.rowid {direction} LIMIT ?"
+            ),
+            &parameters(&values),
+            |row| {
+                Ok(TriggerFireLogRow {
+                    id: row.get(0)?,
+                    event_id: row.get(1)?,
+                    ts: row.get(2)?,
+                    session_key: row_context_key(row, 3)?,
+                    event: row.get(6)?,
+                    decision: row.get(7)?,
+                    scope_id: row.get(8)?,
+                    field: row.get(9)?,
+                    pattern: row.get(10)?,
+                    activated_new: row.get::<_, i64>(11)? != 0,
+                })
+            },
+        )?;
+        Ok(finish_page(entries, limit, |row| row.id))
+    }
+
+    /// One keyset-paginated page of `deliveries`.
+    pub fn deliveries_log(&self, query: &LogQuery) -> Result<LogPage<DeliveryLogRow>, StatsError> {
+        self.deliveries_log_capped(query, PAGE_LIMIT_MAX)
+    }
+
+    /// One oldest-first batch of `deliveries` for streaming export.
+    pub fn deliveries_batch(
+        &self,
+        filter: &Filter,
+        memory: Option<&str>,
+        after_id: Option<i64>,
+        batch_size: usize,
+    ) -> Result<Vec<DeliveryLogRow>, StatsError> {
+        let cap = batch_size.max(1);
+        let query = LogQuery {
+            filter: filter.clone(),
+            memory: memory.map(str::to_string),
+            order: Order::Oldest,
+            limit: cap,
+            before: None,
+            after: after_id,
+        };
+        Ok(self.deliveries_log_capped(&query, cap)?.entries)
+    }
+
+    fn deliveries_log_capped(
+        &self,
+        query: &LogQuery,
+        max_limit: usize,
+    ) -> Result<LogPage<DeliveryLogRow>, StatsError> {
+        let mut conditions = Vec::new();
+        let mut values = Vec::new();
+        push_hook_log_conditions(query, "deliveries.rowid", &mut conditions, &mut values);
+        if let Some(scope) = &query.filter.scope {
+            conditions.push("deliveries.scope = ?".to_string());
+            values.push(SqlValue::Text(scope.clone()));
+        }
+        if let Some(memory) = &query.memory {
+            conditions.push("deliveries.memory = ?".to_string());
+            values.push(SqlValue::Text(memory.clone()));
+        }
+        let clause = where_of(&conditions);
+        let direction = order_direction(query.order);
+        let limit = query.limit.clamp(1, max_limit);
+        values.push(SqlValue::Integer(limit as i64 + 1));
+        let entries = self.rows(
+            &format!(
+                "SELECT deliveries.rowid, deliveries.event_id, hook_events.ts,
+                        hook_events.machine, hook_events.session_id, hook_events.agent,
+                        hook_events.event, deliveries.memory, deliveries.form,
+                        deliveries.reason, deliveries.scope,
+                        coalesce(deliveries.chars, 0), deliveries.bytes
+                 FROM deliveries
+                 JOIN hook_events ON hook_events.id = deliveries.event_id{clause}
+                 ORDER BY deliveries.rowid {direction} LIMIT ?"
+            ),
+            &parameters(&values),
+            |row| {
+                Ok(DeliveryLogRow {
+                    id: row.get(0)?,
+                    event_id: row.get(1)?,
+                    ts: row.get(2)?,
+                    session_key: row_context_key(row, 3)?,
+                    event: row.get(6)?,
+                    memory: row.get(7)?,
+                    form: row.get(8)?,
+                    reason: row.get(9)?,
+                    scope: row.get(10)?,
+                    chars: row.get::<_, i64>(11)?.max(0) as u64,
+                    bytes: row.get::<_, i64>(12)?.max(0) as u64,
+                })
+            },
+        )?;
+        Ok(finish_page(entries, limit, |row| row.id))
+    }
+
+    /// One keyset-paginated page of `tool_calls`.
+    pub fn tool_calls_log(&self, query: &LogQuery) -> Result<LogPage<ToolCallLogRow>, StatsError> {
+        self.tool_calls_log_capped(query, PAGE_LIMIT_MAX)
+    }
+
+    /// One oldest-first batch of `tool_calls` for streaming export.
+    pub fn tool_calls_batch(
+        &self,
+        filter: &Filter,
+        memory: Option<&str>,
+        after_id: Option<i64>,
+        batch_size: usize,
+    ) -> Result<Vec<ToolCallLogRow>, StatsError> {
+        let cap = batch_size.max(1);
+        let query = LogQuery {
+            filter: filter.clone(),
+            memory: memory.map(str::to_string),
+            order: Order::Oldest,
+            limit: cap,
+            before: None,
+            after: after_id,
+        };
+        Ok(self.tool_calls_log_capped(&query, cap)?.entries)
+    }
+
+    fn tool_calls_log_capped(
+        &self,
+        query: &LogQuery,
+        max_limit: usize,
+    ) -> Result<LogPage<ToolCallLogRow>, StatsError> {
+        let mut conditions = Vec::new();
+        let mut values = Vec::new();
+        query
+            .filter
+            .push_window(&mut conditions, &mut values, "tool_calls.ts");
+        match (&query.filter.session, query.filter.include_subagents) {
+            (Some(session), _) if session.is_subagent() => {
+                conditions.push("tool_calls.session_key = ?".to_string());
+                values.push(SqlValue::Text(session.to_string()));
+            }
+            (Some(session), true) => {
+                let session = session.session_context().to_string();
+                let descendants = format!("{session}/");
+                conditions.push(
+                    "(tool_calls.session_key = ?
+                      OR substr(tool_calls.session_key, 1, ?) = ?)"
+                        .to_string(),
+                );
+                values.push(SqlValue::Text(session));
+                values.push(SqlValue::Integer(descendants.chars().count() as i64));
+                values.push(SqlValue::Text(descendants));
+            }
+            (Some(session), false) => {
+                conditions.push("tool_calls.session_key = ?".to_string());
+                values.push(SqlValue::Text(session.session_context().to_string()));
+            }
+            (None, true) => {}
+            (None, false) => {
+                conditions.push("tool_calls.session_key NOT LIKE '%/%/%'".to_string());
+            }
+        }
+        if let Some(scope) = &query.filter.scope {
+            conditions.push("tool_calls.scope = ?".to_string());
+            values.push(SqlValue::Text(scope.clone()));
+        }
+        if let Some(memory) = &query.memory {
+            conditions.push("tool_calls.memory = ?".to_string());
+            values.push(SqlValue::Text(memory.clone()));
+        }
+        push_cursor_conditions(query, "tool_calls.id", &mut conditions, &mut values);
+        let clause = where_of(&conditions);
+        let direction = order_direction(query.order);
+        let limit = query.limit.clamp(1, max_limit);
+        values.push(SqlValue::Integer(limit as i64 + 1));
+        let entries = self.rows(
+            &format!(
+                "SELECT tool_calls.id, tool_calls.ts, tool_calls.tool,
+                        tool_calls.session_key, tool_calls.memory,
+                        tool_calls.scope, tool_calls.ok
+                 FROM tool_calls{clause}
+                 ORDER BY tool_calls.id {direction} LIMIT ?"
+            ),
+            &parameters(&values),
+            |row| {
+                Ok(ToolCallLogRow {
+                    id: row.get(0)?,
+                    ts: row.get(1)?,
+                    tool: row.get(2)?,
+                    session_key: row.get(3)?,
+                    memory: row.get(4)?,
+                    scope: row.get(5)?,
+                    ok: row.get::<_, i64>(6)? != 0,
+                })
+            },
+        )?;
+        Ok(finish_page(entries, limit, |row| row.id))
     }
 }
 

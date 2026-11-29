@@ -470,6 +470,45 @@ pub struct ActivationPage {
     pub next: Option<i64>,
 }
 
+/// Rows read per SQLite batch when streaming an export.
+pub const EXPORT_BATCH_SIZE: usize = 500;
+
+/// Which entries to stream in an activation export.
+#[derive(Clone, Debug)]
+pub struct ActivationExportFilter {
+    /// One context. A main context's key includes its subagents when
+    /// `include_subagents` is true; a subagent's key reads that subagent alone.
+    pub context: Option<ContextKey>,
+    pub include_subagents: bool,
+    pub scope: Option<String>,
+    pub window: Window,
+    /// When true, include the full stored message text alongside each trigger
+    /// or `kept_off` entry.
+    pub include_messages: bool,
+}
+
+impl Default for ActivationExportFilter {
+    fn default() -> Self {
+        Self {
+            context: None,
+            include_subagents: true,
+            scope: None,
+            window: Window::default(),
+            include_messages: false,
+        }
+    }
+}
+
+/// One line of a streamed activation export.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ActivationExportRow {
+    #[serde(flatten)]
+    pub entry: ActivationEntry,
+    /// Present when `include_messages` is true and the entry has a stored text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
 /// One entry with the whole text its trigger matched.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ActivationDetail {
@@ -582,45 +621,73 @@ fn entry_of(row: &rusqlite::Row<'_>) -> Result<ActivationEntry, rusqlite::Error>
     })
 }
 
+struct ActivationPredicate<'a> {
+    context: Option<&'a ContextKey>,
+    include_subagents: bool,
+    scope: Option<&'a str>,
+    window: Window,
+    before: Option<i64>,
+    after: Option<i64>,
+}
+
+fn push_activation_conditions(
+    predicate: &ActivationPredicate<'_>,
+    conditions: &mut Vec<&'static str>,
+    values: &mut Vec<SqlValue>,
+) {
+    if let Some(context) = predicate.context {
+        conditions.push("scope_activations.machine = ?");
+        values.push(SqlValue::Text(context.machine.clone()));
+        conditions.push("scope_activations.session_id = ?");
+        values.push(SqlValue::Text(context.session_id.clone()));
+        if context.is_subagent() || !predicate.include_subagents {
+            conditions.push("scope_activations.agent = ?");
+            values.push(SqlValue::Text(context.agent.clone()));
+        }
+    } else if !predicate.include_subagents {
+        conditions.push("scope_activations.agent = ?");
+        values.push(SqlValue::Text(MAIN_AGENT.to_string()));
+    }
+    if let Some(scope) = predicate.scope {
+        conditions.push("scope_activations.scope_id = ?");
+        values.push(SqlValue::Text(scope.to_string()));
+    }
+    if let Some(from) = predicate.window.from {
+        conditions.push("scope_activations.ts >= ?");
+        values.push(SqlValue::Text(stamp(from)));
+    }
+    if let Some(to) = predicate.window.to {
+        conditions.push("scope_activations.ts <= ?");
+        values.push(SqlValue::Text(stamp(to)));
+    }
+    if let Some(before) = predicate.before {
+        conditions.push("scope_activations.id < ?");
+        values.push(SqlValue::Integer(before));
+    }
+    if let Some(after) = predicate.after {
+        conditions.push("scope_activations.id > ?");
+        values.push(SqlValue::Integer(after));
+    }
+}
+
 impl StatsReader {
     /// One page of the log, in the order the filter asks for, with the cursor
     /// of the page after it.
     pub fn activations(&self, filter: &ActivationFilter) -> Result<ActivationPage, StatsError> {
         let mut conditions = Vec::new();
         let mut values = vec![SqlValue::Integer(LISTED_MATCH_CHARS)];
-        if let Some(context) = &filter.context {
-            conditions.push("scope_activations.machine = ?");
-            values.push(SqlValue::Text(context.machine.clone()));
-            conditions.push("scope_activations.session_id = ?");
-            values.push(SqlValue::Text(context.session_id.clone()));
-            if context.is_subagent() || !filter.include_subagents {
-                conditions.push("scope_activations.agent = ?");
-                values.push(SqlValue::Text(context.agent.clone()));
-            }
-        } else if !filter.include_subagents {
-            conditions.push("scope_activations.agent = ?");
-            values.push(SqlValue::Text(MAIN_AGENT.to_string()));
-        }
-        if let Some(scope) = &filter.scope {
-            conditions.push("scope_activations.scope_id = ?");
-            values.push(SqlValue::Text(scope.clone()));
-        }
-        if let Some(from) = filter.window.from {
-            conditions.push("scope_activations.ts >= ?");
-            values.push(SqlValue::Text(stamp(from)));
-        }
-        if let Some(to) = filter.window.to {
-            conditions.push("scope_activations.ts <= ?");
-            values.push(SqlValue::Text(stamp(to)));
-        }
-        if let Some(before) = filter.before {
-            conditions.push("scope_activations.id < ?");
-            values.push(SqlValue::Integer(before));
-        }
-        if let Some(after) = filter.after {
-            conditions.push("scope_activations.id > ?");
-            values.push(SqlValue::Integer(after));
-        }
+        push_activation_conditions(
+            &ActivationPredicate {
+                context: filter.context.as_ref(),
+                include_subagents: filter.include_subagents,
+                scope: filter.scope.as_deref(),
+                window: filter.window,
+                before: filter.before,
+                after: filter.after,
+            },
+            &mut conditions,
+            &mut values,
+        );
         let clause = match conditions.is_empty() {
             true => String::new(),
             false => format!(" WHERE {}", conditions.join(" AND ")),
@@ -629,7 +696,7 @@ impl StatsReader {
             Order::Oldest => "ASC",
             Order::Newest => "DESC",
         };
-        let limit = filter.limit.min(PAGE_LIMIT_MAX);
+        let limit = filter.limit.clamp(1, PAGE_LIMIT_MAX);
         // One more than the page, which is what says whether there is a next.
         values.push(SqlValue::Integer(limit as i64 + 1));
         let mut entries = self.rows(
@@ -648,6 +715,70 @@ impl StatsReader {
             false => None,
         };
         Ok(ActivationPage { entries, next })
+    }
+
+    /// One keyset-ordered batch of activation entries for streaming export,
+    /// oldest first (`scope_activations.id > after_id`).
+    pub fn activations_batch(
+        &self,
+        filter: &ActivationExportFilter,
+        after_id: Option<i64>,
+        batch_size: usize,
+    ) -> Result<Vec<ActivationExportRow>, StatsError> {
+        let match_chars = if filter.include_messages {
+            i64::MAX
+        } else {
+            LISTED_MATCH_CHARS
+        };
+        let mut conditions = Vec::new();
+        let mut values = vec![SqlValue::Integer(match_chars)];
+        push_activation_conditions(
+            &ActivationPredicate {
+                context: filter.context.as_ref(),
+                include_subagents: filter.include_subagents,
+                scope: filter.scope.as_deref(),
+                window: filter.window,
+                before: None,
+                after: after_id,
+            },
+            &mut conditions,
+            &mut values,
+        );
+        let clause = match conditions.is_empty() {
+            true => String::new(),
+            false => format!(" WHERE {}", conditions.join(" AND ")),
+        };
+        let limit = batch_size.max(1);
+        values.push(SqlValue::Integer(limit as i64));
+        if filter.include_messages {
+            self.rows(
+                &format!(
+                    "SELECT {ENTRY_COLUMNS}, activation_messages.text FROM {ENTRY_SOURCE}{clause}
+                     ORDER BY scope_activations.id ASC LIMIT ?"
+                ),
+                &parameters(&values),
+                |row| {
+                    Ok(ActivationExportRow {
+                        entry: entry_of(row)?,
+                        message: row.get(18)?,
+                    })
+                },
+            )
+        } else {
+            self.rows(
+                &format!(
+                    "SELECT {ENTRY_COLUMNS} FROM {ENTRY_SOURCE}{clause}
+                     ORDER BY scope_activations.id ASC LIMIT ?"
+                ),
+                &parameters(&values),
+                |row| {
+                    Ok(ActivationExportRow {
+                        entry: entry_of(row)?,
+                        message: None,
+                    })
+                },
+            )
+        }
     }
 
     /// One entry with the whole text its trigger matched, absent when the log

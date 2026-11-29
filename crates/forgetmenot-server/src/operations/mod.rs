@@ -18,6 +18,7 @@
 pub mod activations;
 pub mod branches;
 pub mod settings;
+pub mod stats;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

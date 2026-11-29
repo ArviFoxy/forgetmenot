@@ -32,7 +32,8 @@ use crate::store::{ScopeId, ScopeKind};
 
 pub use activations::{ActivationLog, ActivationRecord, Activations};
 pub use queries::{
-    Bucket, Filter, SUMMARY_WINDOWS, SeriesPoint, SessionEventRow, SummaryRow, Window, tokens_of,
+    Bucket, DeliveryLogRow, Filter, HookEventLogRow, LogPage, LogQuery, SUMMARY_WINDOWS,
+    SeriesPoint, SessionEventRow, SummaryRow, ToolCallLogRow, TriggerFireLogRow, Window, tokens_of,
 };
 
 /// How many records may be queued before senders wait.

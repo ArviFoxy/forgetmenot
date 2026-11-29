@@ -13,6 +13,8 @@ use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
 
 use crate::context::ContextKey;
+use crate::operations::stats::{LogTable, StatsReportKind};
+use crate::stats::Bucket;
 use crate::stats::activations::Order;
 use crate::store::memory::MemorySource;
 use crate::store::scope::{Forget, Trigger, TriggerField, TriggerOn};
@@ -609,6 +611,169 @@ pub struct SessionInheritParams {
     /// The session whose scopes this one takes over, as `machine/session-id`.
     /// It has to be a session this server has already seen.
     pub from_session_key: String,
+}
+
+/// Which aggregated statistics report `stats_report` computes.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestedStatsReport {
+    /// Delivered tokens, events, held calls and forgettings over the last 5m, 1h, 1d and 7d, plus live contexts.
+    Summary,
+    /// Per-memory delivery counts by form and reason, fetches, retractions and delivered tokens.
+    Memories,
+    /// Per-trigger pattern fires, new activations and deny share.
+    Triggers,
+    /// Per-scope activations, forgettings, deliveries, tokens, tokens per delivery, memory count and live contexts.
+    Scopes,
+    /// Per-session delivered bytes and tokens, plus the main context's last reported size.
+    Sessions,
+    /// Stopped tool calls and total hook events per UTC day.
+    Denies,
+    /// Hook response latency percentiles (p50, p90, p99, max in microseconds) per event name.
+    Latency,
+    /// Delivered tokens and delivery counts per time bucket (`minute`, `hour`, `day` or `auto`).
+    Series,
+    /// Per-hook-event context size and answer tokens for one context; requires `session`.
+    SessionSeries,
+}
+
+impl From<RequestedStatsReport> for StatsReportKind {
+    fn from(report: RequestedStatsReport) -> Self {
+        match report {
+            RequestedStatsReport::Summary => StatsReportKind::Summary,
+            RequestedStatsReport::Memories => StatsReportKind::Memories,
+            RequestedStatsReport::Triggers => StatsReportKind::Triggers,
+            RequestedStatsReport::Scopes => StatsReportKind::Scopes,
+            RequestedStatsReport::Sessions => StatsReportKind::Sessions,
+            RequestedStatsReport::Denies => StatsReportKind::Denies,
+            RequestedStatsReport::Latency => StatsReportKind::Latency,
+            RequestedStatsReport::Series => StatsReportKind::Series,
+            RequestedStatsReport::SessionSeries => StatsReportKind::SessionSeries,
+        }
+    }
+}
+
+/// Time bucket size for the `series` statistics report.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestedBucket {
+    /// Choose the coarsest bucket that yields a readable number of points.
+    Auto,
+    /// One-minute buckets.
+    Minute,
+    /// One-hour buckets.
+    Hour,
+    /// One-day buckets.
+    Day,
+}
+
+impl From<RequestedBucket> for Option<Bucket> {
+    fn from(bucket: RequestedBucket) -> Self {
+        match bucket {
+            RequestedBucket::Auto => None,
+            RequestedBucket::Minute => Some(Bucket::Minute),
+            RequestedBucket::Hour => Some(Bucket::Hour),
+            RequestedBucket::Day => Some(Bucket::Day),
+        }
+    }
+}
+
+/// Parameters for `stats_report`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct StatsReportParams {
+    /// Which aggregated report to compute.
+    pub report: RequestedStatsReport,
+    /// Only rows at or after this time, in ISO 8601 with an offset, such as
+    /// `2026-10-04T12:00:00Z`.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// Only rows at or before this time, in the same form as `from`.
+    #[serde(default)]
+    pub to: Option<String>,
+    /// Restrict to one session (`machine/session-id`), or one context
+    /// (`machine/session-id/agent-id`) for `session_series`. Required when
+    /// `report` is `session_series`.
+    #[serde(default)]
+    pub session: Option<String>,
+    /// Restrict to one scope id where applicable (`memories`, `triggers`,
+    /// `scopes`, `sessions`, `summary`, `series`).
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Whether a session's subagents count towards it; true when absent.
+    #[serde(default)]
+    pub include_subagents: Option<bool>,
+    /// Time bucket size when `report` is `series`; `auto` when absent.
+    #[serde(default)]
+    pub bucket: Option<RequestedBucket>,
+}
+
+/// Which raw statistics log table `stats_log` reads.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestedLogTable {
+    /// Every hook event answered by the server, with decision, latency and answer size.
+    HookEvents,
+    /// Every trigger match recorded during a hook event.
+    TriggerFires,
+    /// Every memory delivery, retraction or shrink recorded during a hook event.
+    Deliveries,
+    /// Every recorded MCP tool call.
+    ToolCalls,
+}
+
+impl From<RequestedLogTable> for LogTable {
+    fn from(table: RequestedLogTable) -> Self {
+        match table {
+            RequestedLogTable::HookEvents => LogTable::HookEvents,
+            RequestedLogTable::TriggerFires => LogTable::TriggerFires,
+            RequestedLogTable::Deliveries => LogTable::Deliveries,
+            RequestedLogTable::ToolCalls => LogTable::ToolCalls,
+        }
+    }
+}
+
+/// Parameters for `stats_log`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct StatsLogParams {
+    /// Which raw log table to read.
+    pub table: RequestedLogTable,
+    /// Only rows at or after this time, in ISO 8601 with an offset, such as
+    /// `2026-10-04T12:00:00Z`.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// Only rows at or before this time, in the same form as `from`.
+    #[serde(default)]
+    pub to: Option<String>,
+    /// Only rows for this session (`machine/session-id`, with subagents unless
+    /// `include_subagents` is false) or this specific subagent
+    /// (`machine/session-id/agent-id`).
+    #[serde(default)]
+    pub session: Option<String>,
+    /// Only rows for this scope id (applies to `trigger_fires`, `deliveries`
+    /// and `tool_calls`).
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Only rows for this memory id (applies to `deliveries` and `tool_calls`).
+    #[serde(default)]
+    pub memory: Option<String>,
+    /// Whether a session's subagents are included when `session` is absent or
+    /// names a main session; true when absent.
+    #[serde(default)]
+    pub include_subagents: Option<bool>,
+    /// `newest` first (default) or `oldest` first.
+    #[serde(default)]
+    pub order: Option<RequestedOrder>,
+    /// Rows per page, at most 200; 50 when absent.
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// Only rows with an id strictly below this cursor: the `next` returned by
+    /// a `newest`-first page.
+    #[serde(default)]
+    pub before: Option<i64>,
+    /// Only rows with an id strictly above this cursor: the `next` returned by
+    /// an `oldest`-first page.
+    #[serde(default)]
+    pub after: Option<i64>,
 }
 
 /// The context a `session_key` names.

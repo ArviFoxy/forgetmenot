@@ -60,6 +60,9 @@ const SCOPE_TOOLS: [&str; 6] = [
 /// The settings tools, which read and change the store's behaviour settings.
 const SETTINGS_TOOLS: [&str; 2] = ["settings_get", "settings_set"];
 
+/// The statistics tools, which read aggregated reports and paginated raw logs.
+const STATS_TOOLS: [&str; 2] = ["stats_report", "stats_log"];
+
 /// The tools that write to the store, each of which takes an optional branch.
 const WRITE_TOOLS: [&str; 8] = [
     "memory_put",
@@ -86,6 +89,9 @@ const SETTINGS_FAMILY_PHRASE: &str = "behaviour settings";
 
 /// What a scope tool's description has to say: what a scope is.
 const SCOPE_FAMILY_PHRASE: &str = "label that groups memories";
+
+/// What a statistics tool's description has to say: it reads the statistics log.
+const STATS_FAMILY_PHRASE: &str = "statistics log";
 
 /// A line of `bench-power`'s body of the example store and of no other memory,
 /// so that "the whole body came back" can be told apart from "an index line
@@ -128,6 +134,8 @@ fn tools_list_offers_exactly_the_tools_the_hook_knows_and_each_description_names
             BRANCH_FAMILY_PHRASE
         } else if SETTINGS_TOOLS.contains(&tool.name.as_ref()) {
             SETTINGS_FAMILY_PHRASE
+        } else if STATS_TOOLS.contains(&tool.name.as_ref()) {
+            STATS_FAMILY_PHRASE
         } else {
             SESSION_FAMILY_PHRASE
         };
@@ -207,6 +215,7 @@ fn the_server_says_which_families_it_has_and_where_the_session_key_comes_from() 
         "scope management",
         "settings management",
         "session management",
+        "statistics tools",
     ] {
         assert!(
             instructions.contains(family),
@@ -1501,4 +1510,133 @@ fn a_time_bound_that_is_not_iso_8601_is_an_invalid_parameter() {
         ),
         other => panic!("a malformed bound must be an MCP error, got {other}"),
     }
+}
+
+/// Detects `stats_report` drifting from the HTTP statistics endpoints or
+/// failing to reject `session_series` without a session key.
+#[test]
+fn stats_report_matches_http_aggregates_and_validates_session_series() {
+    let server = TestServer::start(example_store_files(), |_| {});
+    server.hook(
+        "alpha",
+        Some(10_000),
+        &common::hook_fixture("session_start"),
+    );
+    prompt_in(&server, "session-1", WIDGET_PROMPT);
+    let session = server.mcp();
+
+    for (report, http_path) in [
+        ("summary", "/api/stats/summary"),
+        ("memories", "/api/stats/memories"),
+        ("triggers", "/api/stats/triggers"),
+        ("scopes", "/api/stats/scopes"),
+        ("sessions", "/api/stats/sessions"),
+        ("denies", "/api/stats/denies"),
+        ("latency", "/api/stats/latency"),
+        ("series", "/api/stats/series?bucket=hour"),
+    ] {
+        let mut params = json!({ "report": report });
+        if report == "series" {
+            params["bucket"] = json!("hour");
+        }
+        let mcp_answer = tool_json(&session.call("stats_report", params));
+        let (status, http_answer) = server.api("GET", http_path, None);
+        assert_eq!(status, 200, "GET {http_path} must succeed");
+        assert_eq!(
+            mcp_answer, http_answer,
+            "stats_report `{report}` must match GET {http_path}"
+        );
+    }
+
+    let session_series = tool_json(&session.call(
+        "stats_report",
+        json!({ "report": "session_series", "session": "alpha/session-1" }),
+    ));
+    let (status, http_series) =
+        server.api("GET", "/api/stats/session/alpha/session-1/series", None);
+    assert_eq!(status, 200);
+    assert_eq!(
+        session_series, http_series,
+        "stats_report `session_series` must match the HTTP endpoint"
+    );
+
+    let missing_session = session
+        .try_call("stats_report", json!({ "report": "session_series" }))
+        .expect_err("session_series without session must be refused");
+    match &missing_session {
+        ServiceError::McpError(error) => assert_eq!(
+            error.code,
+            ErrorCode::INVALID_PARAMS,
+            "missing session on session_series must be INVALID_PARAMS, got {missing_session}"
+        ),
+        other => panic!("expected MCP error, got {other}"),
+    }
+}
+
+/// Detects `stats_log` failing to paginate or filter across all four raw log
+/// tables.
+#[test]
+fn stats_log_reads_and_paginates_all_four_raw_log_tables() {
+    let server = TestServer::start(example_store_files(), |_| {});
+    server.hook(
+        "alpha",
+        Some(10_000),
+        &common::hook_fixture("session_start"),
+    );
+    prompt_in(&server, "session-1", WIDGET_PROMPT);
+    let session = server.mcp();
+
+    // Generate a recorded tool call (`memory_get` with `session_key`).
+    let fetched = session.call(
+        "memory_get",
+        json!({ "id": "bench-power", "session_key": "alpha/session-1" }),
+    );
+    assert_ne!(fetched.is_error, Some(true));
+
+    // Paginate hook_events 1 row at a time newest-first.
+    let page1 = tool_json(&session.call(
+        "stats_log",
+        json!({ "table": "hook_events", "limit": 1, "order": "newest" }),
+    ));
+    let next = page1["next"]
+        .as_i64()
+        .expect("page 1 must have a next cursor");
+    let page2 = tool_json(&session.call(
+        "stats_log",
+        json!({ "table": "hook_events", "limit": 1, "order": "newest", "before": next }),
+    ));
+    assert_eq!(page1["entries"][0]["event"], json!("UserPromptSubmit"));
+    assert_eq!(page2["entries"][0]["event"], json!("SessionStart"));
+    assert!(page2["next"].is_null(), "only two events were recorded");
+
+    let fires = tool_json(&session.call(
+        "stats_log",
+        json!({ "table": "trigger_fires", "scope": "widgets" }),
+    ));
+    assert_eq!(
+        fires["entries"].as_array().map(Vec::len),
+        Some(1),
+        "must find the widgets trigger fire, got {fires}"
+    );
+
+    let deliveries = tool_json(&session.call(
+        "stats_log",
+        json!({ "table": "deliveries", "memory": "widget-naming" }),
+    ));
+    assert_eq!(
+        deliveries["entries"].as_array().map(Vec::len),
+        Some(1),
+        "must filter deliveries by memory, got {deliveries}"
+    );
+
+    let calls = tool_json(&session.call(
+        "stats_log",
+        json!({ "table": "tool_calls", "memory": "bench-power" }),
+    ));
+    assert_eq!(
+        calls["entries"].as_array().map(Vec::len),
+        Some(1),
+        "must filter tool_calls by memory, got {calls}"
+    );
+    assert_eq!(calls["entries"][0]["tool"], json!("memory_get"));
 }

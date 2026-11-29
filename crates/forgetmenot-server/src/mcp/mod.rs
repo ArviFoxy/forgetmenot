@@ -18,6 +18,8 @@
 //! - `branch_*` opens, inspects and lands a transaction, which is a git branch:
 //!   writes made on one become a single commit on `main` when it lands.
 //! - `session_*` changes the calling context alone and never touches the store.
+//! - `stats_*` reads the server's statistics log: aggregated reports and
+//!   keyset-paginated raw rows. It never touches the store or any session.
 //!
 //! An MCP tool call carries no session identity, so the calling context is a
 //! parameter: `session_key`, printed in the session's first hook context.
@@ -39,12 +41,13 @@ use crate::context::ContextKey;
 use crate::operations::activations as activation_operations;
 use crate::operations::branches::{self, LandRequest};
 use crate::operations::settings::{self as settings_operations, SettingsWriteRequest};
+use crate::operations::stats::{self as stats_operations, StatsReportKind, StatsReportRequest};
 use crate::operations::{
     self, CurrentDocument, DeleteRequest, DocumentKind, MemoryFilter, MemoryWriteRequest,
     OperationError, RenameRequest, ReplaceTextRequest, ScopeWriteRequest, SetFieldsRequest,
 };
 use crate::stats::activations::{ActivationFilter, PAGE_LIMIT_DEFAULT, PAGE_LIMIT_MAX};
-use crate::stats::{MEMORY_GET_TOOL, ToolCallRecord, Window};
+use crate::stats::{Filter, LogQuery, MEMORY_GET_TOOL, ToolCallRecord, Window};
 use crate::store::branch::BranchName;
 use crate::store::validate::WriteMode;
 use crate::store::{MemoryId, ScopeId};
@@ -54,7 +57,7 @@ use params::{
     MemoryReplaceTextParams, MemorySetFieldsParams, ScopeActivationGetParams,
     ScopeActivationsParams, ScopeDeleteParams, ScopeGetParams, ScopePutParams,
     SessionInheritParams, SessionParams, SessionScopeOffParams, SessionScopeParams,
-    SettingsSetParams, parse_session_key,
+    SettingsSetParams, StatsLogParams, StatsReportParams, parse_session_key,
 };
 
 /// What the model is told about this server when it connects.
@@ -86,7 +89,10 @@ is one git commit and takes effect in every session. The session management tool
 (session_scopes, session_scope_on, session_scope_off, session_inherit) change only the calling \
 session's own scopes and never touch the store; every tool takes session_key, which is printed \
 in this session's first hook context as machine/session-id, or machine/session-id/agent-id \
-inside a subagent.";
+inside a subagent. The statistics tools (stats_report, stats_log) read the server's statistics \
+log and never touch the store or any session: stats_report returns aggregated reports (summary, \
+memories, triggers, scopes, sessions, denies, latency, series, session_series), and stats_log \
+returns keyset-paginated raw rows from hook_events, trigger_fires, deliveries or tool_calls.";
 
 /// The name of every tool this server registers, as the tool itself is named.
 ///
@@ -123,6 +129,8 @@ pub const FORGETMENOT_TOOL_NAMES: &[&str] = &[
     "session_scope_on",
     "session_scope_off",
     "session_inherit",
+    "stats_report",
+    "stats_log",
 ];
 
 /// The tool handler: one per connection, over the server's shared state.
@@ -909,6 +917,90 @@ impl ToolServer {
         let source = parse_session_key(&params.from_session_key)?;
         match operations::session_inherit(&self.state, &key, &source).await {
             Ok(scopes) => json_text(&scopes),
+            Err(error) => Ok(tool_failure(&error)),
+        }
+    }
+
+    #[tool(
+        description = "Statistics family: reads the server's statistics log and never touches the \
+                       store or any session. Computes one aggregated report selected by report: \
+                       summary (5m/1h/1d/7d totals and live contexts), memories, triggers, scopes, \
+                       sessions, denies, latency, series (delivered tokens per time bucket), or \
+                       session_series (per-hook-event context size and answer tokens for one \
+                       context; requires session). Token figures are computed with the store's \
+                       characters_per_token setting."
+    )]
+    async fn stats_report(
+        &self,
+        Parameters(params): Parameters<StatsReportParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let kind: StatsReportKind = params.report.into();
+        let session = match params.session.as_deref() {
+            Some(key) => Some(parse_session_key(key)?),
+            None => None,
+        };
+        if kind == StatsReportKind::SessionSeries && session.is_none() {
+            return Err(ErrorData::invalid_params(
+                "session is required when report is `session_series`",
+                None,
+            ));
+        }
+        let filter = Filter {
+            window: Window {
+                from: requested_time("from", params.from.as_deref())?,
+                to: requested_time("to", params.to.as_deref())?,
+            },
+            session,
+            scope: params.scope.filter(|scope| !scope.is_empty()),
+            include_subagents: params.include_subagents.unwrap_or(true),
+        };
+        let request = StatsReportRequest {
+            kind,
+            filter,
+            bucket: params.bucket.and_then(Into::into),
+        };
+        match stats_operations::stats_report(&self.state, request).await {
+            Ok(report) => json_text(&report),
+            Err(error) => Ok(tool_failure(&error)),
+        }
+    }
+
+    #[tool(
+        description = "Statistics family: reads the server's statistics log and never touches the \
+                       store or any session. Returns one keyset-paginated page ({ entries, next }) \
+                       of raw rows from table: hook_events, trigger_fires, deliveries or \
+                       tool_calls. Newest first by default; pass next as before (newest first) or \
+                       after (oldest first) to fetch the following page."
+    )]
+    async fn stats_log(
+        &self,
+        Parameters(params): Parameters<StatsLogParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let session = match params.session.as_deref() {
+            Some(key) => Some(parse_session_key(key)?),
+            None => None,
+        };
+        let query = LogQuery {
+            filter: Filter {
+                window: Window {
+                    from: requested_time("from", params.from.as_deref())?,
+                    to: requested_time("to", params.to.as_deref())?,
+                },
+                session,
+                scope: params.scope.filter(|scope| !scope.is_empty()),
+                include_subagents: params.include_subagents.unwrap_or(true),
+            },
+            memory: params.memory.filter(|memory| !memory.is_empty()),
+            order: params.order.map(Into::into).unwrap_or_default(),
+            limit: params
+                .limit
+                .map_or(PAGE_LIMIT_DEFAULT, |limit| limit as usize)
+                .clamp(1, PAGE_LIMIT_MAX),
+            before: params.before,
+            after: params.after,
+        };
+        match stats_operations::stats_log(&self.state, params.table.into(), query).await {
+            Ok(page) => json_text(&page),
             Err(error) => Ok(tool_failure(&error)),
         }
     }

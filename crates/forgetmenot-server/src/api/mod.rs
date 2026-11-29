@@ -9,6 +9,7 @@
 //! resource, 409 carrying the document as the store has it now, 422 carrying one
 //! message per problem, 404 and 400 carrying `{"error": ...}`.
 
+pub mod activations;
 pub mod branches;
 pub mod contexts;
 pub mod history;
@@ -47,6 +48,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .merge(machines::router())
         .merge(review::router())
         .merge(stats::router())
+        .merge(activations::router())
 }
 
 /// A request this server refuses before any operation runs: a path that names

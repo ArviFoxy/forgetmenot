@@ -13,12 +13,14 @@ use std::process::Command;
 
 use chrono::DateTime;
 use forgetmenot_server::clock::{Clock, FixedClock};
-use forgetmenot_server::stats::{MEMORY_GET_TOOL, StatsWriter, ToolCallRecord};
+use forgetmenot_server::context::ContextKey;
+use forgetmenot_server::stats::activations::{ActivationExportFilter, Order};
+use forgetmenot_server::stats::{Filter, LogQuery, MEMORY_GET_TOOL, StatsWriter, ToolCallRecord};
 use serde_json::{Value, json};
 
 use common::{
     TestServer, additional_context, binary_path, example_store_with_settings, hook_fixture,
-    permission_decision,
+    permission_decision, test_agent,
 };
 
 /// The machine every event of the sequence comes from.
@@ -652,4 +654,321 @@ fn row_with_two(rows: &Value, first: (&str, &str), second: (&str, &str)) -> Valu
         second.1
     );
     matching[0].clone()
+}
+
+/// Read raw text and content-type from one GET request.
+fn get_raw(server: &TestServer, path: &str) -> (u16, String, String) {
+    let agent = test_agent();
+    let mut response = agent
+        .get(format!("{}{path}", server.url()))
+        .call()
+        .expect("the request reaches the server");
+    let status = response.status().as_u16();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let body = response
+        .body_mut()
+        .read_to_string()
+        .expect("the answer is UTF-8 text");
+    (status, content_type, body)
+}
+
+fn parse_ndjson(text: &str) -> Vec<Value> {
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|error| panic!("NDJSON line must parse: {error}: {line}"))
+        })
+        .collect()
+}
+
+/// Detects keyset pagination dropping rows, duplicating rows across cursors, or
+/// ignoring filters on the four raw statistics tables.
+#[test]
+fn raw_log_queries_paginate_and_filter_accurately() {
+    let server = run_sequence();
+    // Add a subagent event and a tool call to exercise subagent and memory filters.
+    server.hook(
+        MACHINE,
+        TOKENS,
+        &json!({
+            "hook_event_name": "SubagentStart",
+            "session_id": SESSION,
+            "agent_id": "agent-9",
+            "agent_type": "Explore",
+            "cwd": "/home/dev/widgets",
+        }),
+    );
+    let session = server.mcp();
+    session.call(
+        "memory_get",
+        json!({ "id": "bench-power", "session_key": "alpha/session-1" }),
+    );
+    session.call(
+        "memory_get",
+        json!({ "id": "reading-list", "session_key": "alpha/session-1/agent-9" }),
+    );
+
+    let reader = server.stats();
+
+    // Walk all hook_events oldest-first with limit=2 and compare against newest-first.
+    let mut oldest_ids = Vec::new();
+    let mut after = None;
+    loop {
+        let page = reader
+            .hook_events_log(&LogQuery {
+                order: Order::Oldest,
+                limit: 2,
+                after,
+                ..LogQuery::default()
+            })
+            .expect("hook_events_log succeeds");
+        oldest_ids.extend(page.entries.iter().map(|row| row.id));
+        match page.next {
+            Some(cursor) => after = Some(cursor),
+            None => break,
+        }
+    }
+    assert_eq!(
+        oldest_ids.len(),
+        7,
+        "six sequence events plus SubagentStart"
+    );
+
+    let mut newest_ids = Vec::new();
+    let mut before = None;
+    loop {
+        let page = reader
+            .hook_events_log(&LogQuery {
+                order: Order::Newest,
+                limit: 2,
+                before,
+                ..LogQuery::default()
+            })
+            .expect("hook_events_log newest succeeds");
+        newest_ids.extend(page.entries.iter().map(|row| row.id));
+        match page.next {
+            Some(cursor) => before = Some(cursor),
+            None => break,
+        }
+    }
+    newest_ids.reverse();
+    assert_eq!(
+        newest_ids, oldest_ids,
+        "newest-first and oldest-first pagination must cover the exact same rows"
+    );
+
+    // Subagent exclusion on hook_events.
+    let main_only = reader
+        .hook_events_log(&LogQuery {
+            filter: Filter {
+                include_subagents: false,
+                ..Filter::default()
+            },
+            ..LogQuery::default()
+        })
+        .expect("main-only hook_events_log succeeds");
+    assert_eq!(main_only.entries.len(), 6);
+    assert!(
+        main_only
+            .entries
+            .iter()
+            .all(|row| row.session_key == "alpha/session-1")
+    );
+
+    // Exact subagent key match on tool_calls.
+    let subagent_calls = reader
+        .tool_calls_log(&LogQuery {
+            filter: Filter {
+                session: Some(ContextKey::subagent("alpha", "session-1", "agent-9")),
+                ..Filter::default()
+            },
+            ..LogQuery::default()
+        })
+        .expect("subagent tool_calls_log succeeds");
+    assert_eq!(subagent_calls.entries.len(), 1);
+    assert_eq!(
+        subagent_calls.entries[0].memory.as_deref(),
+        Some("reading-list")
+    );
+
+    // Scope and memory filters on deliveries and trigger_fires.
+    let widget_fires = reader
+        .trigger_fires_log(&LogQuery {
+            filter: Filter {
+                scope: Some("widgets".to_string()),
+                ..Filter::default()
+            },
+            ..LogQuery::default()
+        })
+        .expect("trigger_fires_log succeeds");
+    assert_eq!(widget_fires.entries.len(), 3);
+
+    let widget_deliveries = reader
+        .deliveries_log(&LogQuery {
+            memory: Some("widget-naming".to_string()),
+            ..LogQuery::default()
+        })
+        .expect("deliveries_log succeeds");
+    // Step 2 (prompt), Step 6 (compact), plus SubagentStart inheriting `widgets`.
+    assert_eq!(widget_deliveries.entries.len(), 3);
+
+    let main_widget_deliveries = reader
+        .deliveries_log(&LogQuery {
+            filter: Filter {
+                include_subagents: false,
+                ..Filter::default()
+            },
+            memory: Some("widget-naming".to_string()),
+            ..LogQuery::default()
+        })
+        .expect("main-only deliveries_log succeeds");
+    assert_eq!(main_widget_deliveries.entries.len(), 2);
+}
+
+/// Detects `GET /api/activations/export` returning the wrong media type,
+/// omitting requested messages, leaking messages when not requested, or
+/// mishandling filters and disabled logs.
+#[test]
+fn activation_export_endpoint_streams_ndjson_with_filters_and_optional_messages() {
+    let server = run_sequence();
+    server.hook(
+        MACHINE,
+        TOKENS,
+        &json!({
+            "hook_event_name": "SubagentStart",
+            "session_id": SESSION,
+            "agent_id": "agent-9",
+            "agent_type": "Explore",
+            "cwd": "/home/dev/widgets",
+        }),
+    );
+
+    // Default export omits `message` and returns application/x-ndjson.
+    let (status, content_type, body) = get_raw(&server, "/api/activations/export");
+    assert_eq!(status, 200, "export must succeed, got {body}");
+    assert!(
+        content_type.starts_with("application/x-ndjson"),
+        "expected application/x-ndjson content-type, got {content_type:?}"
+    );
+    let rows = parse_ndjson(&body);
+    assert!(
+        rows.len() >= 2,
+        "expected widgets + implied rocketry (and subagent inherited) entries, got {rows:#?}"
+    );
+    // Strict ascending id order.
+    let ids: Vec<i64> = rows.iter().map(|row| row["id"].as_i64().unwrap()).collect();
+    assert!(
+        ids.windows(2).all(|pair| pair[0] < pair[1]),
+        "NDJSON stream must be strictly ascending by id, got {ids:?}"
+    );
+    assert!(
+        rows.iter().all(|row| row.get("message").is_none()),
+        "default export must omit full message bodies, got {rows:#?}"
+    );
+
+    // With include_messages=true and scope=widgets, the trigger entry carries the prompt text.
+    let (status, _, body) = get_raw(
+        &server,
+        "/api/activations/export?scope=widgets&include_messages=true&include_subagents=false",
+    );
+    assert_eq!(status, 200);
+    let widget_rows = parse_ndjson(&body);
+    assert_eq!(
+        widget_rows.len(),
+        1,
+        "expected 1 main-session widgets activation, got {widget_rows:#?}"
+    );
+    assert_eq!(
+        widget_rows[0]["message"],
+        json!("check the widget numbering before we continue")
+    );
+
+    // Batch reader walks multi-batch streams cleanly even with batch_size=1.
+    let reader = server.stats();
+    let export_filter = ActivationExportFilter {
+        include_messages: true,
+        ..ActivationExportFilter::default()
+    };
+    let mut batched_ids = Vec::new();
+    let mut after_id = None;
+    loop {
+        let batch = reader
+            .activations_batch(&export_filter, after_id, 1)
+            .expect("batch read succeeds");
+        if batch.is_empty() {
+            break;
+        }
+        after_id = batch.last().map(|row| row.entry.id);
+        batched_ids.extend(batch.iter().map(|row| row.entry.id));
+    }
+    assert_eq!(batched_ids, ids);
+
+    // Bad query parameters return 400.
+    let (status, _, _) = get_raw(&server, "/api/activations/export?include_messages=maybe");
+    assert_eq!(status, 400);
+
+    // When activation logging is off, export returns 404.
+    let off_server = TestServer::start(
+        example_store_with_settings("format_version: 1\n"),
+        |config| {
+            config.activation_log = false;
+        },
+    );
+    let (status, _, _) = get_raw(&off_server, "/api/activations/export");
+    assert_eq!(status, 404);
+}
+
+/// Detects `forgetmenot export` failing to stream valid NDJSON across all five
+/// supported tables and filters.
+#[test]
+fn forgetmenot_export_cli_streams_ndjson_for_activations_and_raw_tables() {
+    let server = run_sequence();
+    server.mcp().call(
+        "memory_get",
+        json!({ "id": "bench-power", "session_key": "alpha/session-1" }),
+    );
+    // Flush queued stats before running the external binary.
+    let _ = server.stats();
+
+    let run_export = |extra: &[&str]| -> Vec<Value> {
+        let output = Command::new(binary_path())
+            .args(["export", "--stats-path"])
+            .arg(server.stats_path())
+            .args(extra)
+            .output()
+            .expect("forgetmenot export runs");
+        assert!(
+            output.status.success(),
+            "forgetmenot export {extra:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        parse_ndjson(&String::from_utf8_lossy(&output.stdout))
+    };
+
+    // Default table is activations; --include-messages attaches the prompt text.
+    let activations = run_export(&["--scope", "widgets", "--include-messages"]);
+    assert_eq!(activations.len(), 1);
+    assert_eq!(
+        activations[0]["message"],
+        json!("check the widget numbering before we continue")
+    );
+
+    let events = run_export(&["--table", "hook_events"]);
+    assert_eq!(events.len(), 6);
+
+    let fires = run_export(&["--table", "trigger_fires", "--scope", "widgets"]);
+    assert_eq!(fires.len(), 3);
+
+    let deliveries = run_export(&["--table", "deliveries", "--memory", "widget-naming"]);
+    assert_eq!(deliveries.len(), 2);
+
+    let calls = run_export(&["--table", "tool_calls", "--memory", "bench-power"]);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["tool"], json!("memory_get"));
 }

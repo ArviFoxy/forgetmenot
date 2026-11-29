@@ -1,17 +1,21 @@
 //! The `forgetmenot` command.
 
 use std::collections::BTreeSet;
+use std::io::{self, BufWriter, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::{Args, Parser, Subcommand};
+use chrono::{DateTime, Utc};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use forgetmenot_server::clock::SystemClock;
 use forgetmenot_server::config::{Config, DEFAULT_SNAPSHOT_DEBOUNCE_MS};
+use forgetmenot_server::context::ContextKey;
+use forgetmenot_server::stats::activations::{ActivationExportFilter, EXPORT_BATCH_SIZE};
 use forgetmenot_server::stats::{
     DenyDayRow, Filter, LatencyRow, MemoryStatsRow, SessionStatsRow, StatsReader, TriggerStatsRow,
-    format_bytes, tokens_of,
+    Window, format_bytes, tokens_of,
 };
 use forgetmenot_server::store::catalog::Catalog;
 use forgetmenot_server::store::git::GitRepo;
@@ -51,6 +55,9 @@ enum Command {
     /// what each trigger and scope did, stopped calls per day, hook latency and
     /// delivered bytes per session, each session counting its subagents.
     Stats(StatsArgs),
+    /// Stream rows from the statistics database as newline-delimited JSON
+    /// (NDJSON) to stdout.
+    Export(ExportArgs),
 }
 
 /// Where the server listens and what it reads and writes.
@@ -127,6 +134,7 @@ fn main() -> ExitCode {
         Command::Migrate { store } => migrate_store(&store),
         Command::Serve(arguments) => serve(arguments.into_config()),
         Command::Stats(arguments) => stats(&arguments),
+        Command::Export(arguments) => export(&arguments),
     }
 }
 
@@ -541,4 +549,198 @@ fn pad<'a>(cells: impl Iterator<Item = &'a str>, widths: &[usize]) -> String {
         .join("  ")
         .trim_end()
         .to_string()
+}
+
+/// Which log table `forgetmenot export` streams.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+#[value(rename_all = "snake_case")]
+enum ExportTable {
+    Activations,
+    HookEvents,
+    TriggerFires,
+    Deliveries,
+    ToolCalls,
+}
+
+/// Arguments for `forgetmenot export`.
+#[derive(Args)]
+struct ExportArgs {
+    /// The sqlite database the server appended statistics to.
+    #[arg(long, value_name = "PATH")]
+    stats_path: PathBuf,
+    /// Which log table to stream as NDJSON.
+    #[arg(long, value_enum, default_value_t = ExportTable::Activations)]
+    table: ExportTable,
+    /// Only rows at or after this RFC 3339 time.
+    #[arg(long, value_name = "TIME")]
+    from: Option<String>,
+    /// Only rows at or before this RFC 3339 time.
+    #[arg(long, value_name = "TIME")]
+    to: Option<String>,
+    /// Only rows for this context (`machine/session-id` or `machine/session-id/agent-id`).
+    #[arg(long, value_name = "KEY")]
+    session: Option<String>,
+    /// Only rows for this scope id.
+    #[arg(long, value_name = "SCOPE")]
+    scope: Option<String>,
+    /// Only rows for this memory id (applies to `deliveries` and `tool_calls`).
+    #[arg(long, value_name = "MEMORY")]
+    memory: Option<String>,
+    /// Exclude subagent rows when filtering a session or exporting all sessions.
+    #[arg(long)]
+    exclude_subagents: bool,
+    /// Include the full matched message text on activation entries (`activations` only).
+    #[arg(long)]
+    include_messages: bool,
+}
+
+fn parse_rfc3339(name: &str, text: Option<&str>) -> Result<Option<DateTime<Utc>>, String> {
+    let Some(text) = text.filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    DateTime::parse_from_rfc3339(text)
+        .map(|instant| Some(instant.with_timezone(&Utc)))
+        .map_err(|error| format!("--{name} is not an RFC 3339 time: {error}"))
+}
+
+fn write_ndjson_batches<T, Fetch>(
+    mut out: impl Write,
+    mut fetch: Fetch,
+    id_of: impl Fn(&T) -> i64,
+) -> Result<(), String>
+where
+    T: Serialize,
+    Fetch: FnMut(Option<i64>) -> Result<Vec<T>, forgetmenot_server::stats::StatsError>,
+{
+    let mut after_id: Option<i64> = None;
+    loop {
+        let batch = fetch(after_id).map_err(|error| error.to_string())?;
+        if batch.is_empty() {
+            break;
+        }
+        after_id = batch.last().map(&id_of);
+        for row in &batch {
+            if let Err(error) = serde_json::to_writer(&mut out, row)
+                .map_err(io::Error::from)
+                .and_then(|()| out.write_all(b"\n"))
+            {
+                if error.kind() == io::ErrorKind::BrokenPipe {
+                    return Ok(());
+                }
+                return Err(format!("failed to write NDJSON output: {error}"));
+            }
+        }
+        if batch.len() < EXPORT_BATCH_SIZE {
+            break;
+        }
+    }
+    if let Err(error) = out.flush()
+        && error.kind() != io::ErrorKind::BrokenPipe
+    {
+        return Err(format!("failed to flush NDJSON output: {error}"));
+    }
+    Ok(())
+}
+
+/// Stream rows from `--stats-path` to stdout as NDJSON in bounded keyset batches.
+fn export(arguments: &ExportArgs) -> ExitCode {
+    let from = match parse_rfc3339("from", arguments.from.as_deref()) {
+        Ok(from) => from,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let to = match parse_rfc3339("to", arguments.to.as_deref()) {
+        Ok(to) => to,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let session = match arguments
+        .session
+        .as_deref()
+        .filter(|key| !key.is_empty())
+        .map(ContextKey::parse)
+        .transpose()
+    {
+        Ok(session) => session,
+        Err(error) => {
+            eprintln!("--session is invalid: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let reader = match StatsReader::open(&arguments.stats_path) {
+        Ok(reader) => reader,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let window = Window { from, to };
+    let include_subagents = !arguments.exclude_subagents;
+    let scope = arguments
+        .scope
+        .as_deref()
+        .filter(|scope| !scope.is_empty())
+        .map(str::to_string);
+    let memory = arguments
+        .memory
+        .as_deref()
+        .filter(|memory| !memory.is_empty());
+    let filter = Filter {
+        window,
+        session: session.clone(),
+        scope: scope.clone(),
+        include_subagents,
+    };
+
+    let stdout = io::stdout();
+    let writer = BufWriter::new(stdout.lock());
+    let result = match arguments.table {
+        ExportTable::Activations => {
+            let export_filter = ActivationExportFilter {
+                context: session,
+                include_subagents,
+                scope,
+                window,
+                include_messages: arguments.include_messages,
+            };
+            write_ndjson_batches(
+                writer,
+                |after_id| reader.activations_batch(&export_filter, after_id, EXPORT_BATCH_SIZE),
+                |row| row.entry.id,
+            )
+        }
+        ExportTable::HookEvents => write_ndjson_batches(
+            writer,
+            |after_id| reader.hook_events_batch(&filter, after_id, EXPORT_BATCH_SIZE),
+            |row| row.id,
+        ),
+        ExportTable::TriggerFires => write_ndjson_batches(
+            writer,
+            |after_id| reader.trigger_fires_batch(&filter, after_id, EXPORT_BATCH_SIZE),
+            |row| row.id,
+        ),
+        ExportTable::Deliveries => write_ndjson_batches(
+            writer,
+            |after_id| reader.deliveries_batch(&filter, memory, after_id, EXPORT_BATCH_SIZE),
+            |row| row.id,
+        ),
+        ExportTable::ToolCalls => write_ndjson_batches(
+            writer,
+            |after_id| reader.tool_calls_batch(&filter, memory, after_id, EXPORT_BATCH_SIZE),
+            |row| row.id,
+        ),
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
 }

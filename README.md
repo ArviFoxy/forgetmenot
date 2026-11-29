@@ -146,6 +146,7 @@ Claude Code does not show the model a long hook answer. Past 10 000 characters (
 - `GET /api/history/<oid>`: one commit with every file it changed, each carrying its status, its own diff, and the `memory_id` or `scope_id` the file holds.
 - `GET /api/contexts/<key>/prompt?mode=due|all`: the text one context would be given, rendered by the renderer the hook uses and recording nothing. `due` is what its next hook event would deliver; `all` is every pinned memory of its active scopes in full and every other memory as its description, as if the context had been told nothing.
 - `GET /api/stats/*`: what the log holds. `summary` reports delivered tokens, events, held calls and forgettings over the last five minutes, hour, day and week, with the contexts live now. `series?bucket=auto|minute|hour|day` reports delivered tokens per bucket, `auto` choosing the coarsest bucket that gives a readable number of points. `session/<key>/series` reports, per hook event of one context, the context size Claude Code measured and the tokens that event's answer carried. `memories`, `scopes`, `sessions` and `triggers` report per memory, scope, session and trigger pattern, `sessions` giving one row per main context. Every one of them takes `from` and `to` as RFC 3339 times and, where it applies, `session=<key>`, `scope=<id>` and `include_subagents=true|false`, which decides whether a session's subagents count towards it and is on by default; an unreadable time, bucket or flag is a 400 and a context the log has no event of is a 404. Every token figure is `chars / characters_per_token` rounded up, computed here so the frontend converts nothing.
+- `GET /api/activations/export`: streams matching scope activation log entries as newline-delimited JSON (`application/x-ndjson`), oldest first. Takes `from`, `to`, `session`, `scope`, `include_subagents=true|false` (default `true`) and `include_messages=true|false` (default `false`, attaching the full matched message text when `true`). Returns 404 when `--no-activation-log` is set.
 - `/`: the frontend, served from `web/dist`.
 
 Claude Code templates for the hooks block and the MCP registration are in `examples/claude-code/`, and Antigravity's two files are in `examples/antigravity/`. An example store is in `examples/store/`.
@@ -205,6 +206,13 @@ Session tools change what the calling session receives and never touch the store
 
 Every session tool takes the session key that the first hook event of the session prints.
 
+Statistics tools read the server's statistics database and never touch the store or any session.
+
+| Tool | What it does |
+|---|---|
+| `stats_report` | Run one aggregated report (`summary`, `memories`, `triggers`, `scopes`, `sessions`, `denies`, `latency`, `series`, or `session_series`) with optional `from`, `to`, `session`, `scope`, `include_subagents`, and `bucket` filters, matching `/api/stats/*` |
+| `stats_log` | Read keyset-paginated raw rows (`{ entries, next }`) from `hook_events`, `trigger_fires`, `deliveries`, or `tool_calls`, filtered by `from`, `to`, `session`, `scope`, `memory`, and `include_subagents`, newest or oldest first (`limit` default 50, max 200) |
+
 ### Branches
 
 To land several changes as one commit, work on a branch:
@@ -217,7 +225,7 @@ branch_land commit_title="..."    merge into main as one commit with that title
 branch_abandon                    throw the branch away
 ```
 
-Nothing on a branch reaches any session until it lands. The commit a land makes carries the `commit_body` given to `branch_land`, then the title of every write on the branch with that write's own `commit_body` beneath it. A write on a branch is checked on its own; whether every link resolves and every scope exists is checked when the branch lands, so memories that link to each other can be written in any order. Landing is a three-way merge, so changes made on `main` in the meantime are kept, and two branches that edited different parts of the same memory both land. When the branch and `main` changed the same lines, landing reports the file with its three versions and leaves everything as it was; write the version you want on the branch and land again. Branches are ordinary git refs under `tx/`, so nothing about them is lost on a restart.
+Nothing on a branch reaches any session until it lands. The commit a land makes carries the `commit_body` given to `branch_land`, then the title of every write on the branch with that write's own `commit_body` beneath it. A write on a branch is checked on its own; cross-document rules (such as whether every named scope exists) are checked when the branch lands, so scopes and memories that reference each other can be written in any order, and pre-existing unrelated errors on `main` do not block landing. Landing is a three-way merge, so changes made on `main` in the meantime are kept, and two branches that edited different parts of the same memory both land. When the branch and `main` changed the same lines, landing reports the file with its three versions and leaves everything as it was; write the version you want on the branch and land again. Branches are ordinary git refs under `tx/`, so nothing about them is lost on a restart.
 
 ## Running
 
@@ -225,13 +233,15 @@ Nothing on a branch reaches any session until it lands. The commit a land makes 
 cargo build --release
 (cd web && npm ci && npm run build)
 forgetmenot check --store /path/to/store
+forgetmenot migrate --store /path/to/store
 forgetmenot serve --store /path/to/store --listen 0.0.0.0:7373 --web-dist web/dist \
     --state-path /var/lib/forgetmenot/contexts.json --stats-path /var/lib/forgetmenot/stats.sqlite \
     --allowed-host memory.example:7373
 forgetmenot stats --stats-path /var/lib/forgetmenot/stats.sqlite
+forgetmenot export --stats-path /var/lib/forgetmenot/stats.sqlite --table activations --include-messages
 ```
 
-`--allowed-host` lists every `Host` header value clients use to reach `/mcp`; loopback is always accepted. Session state and open branches are kept indefinitely unless `--context-retention-days` or `--branch-retention-days` is set. How the server behaves towards the agent is the store's own [`config.yml`](#settings), not a flag. `forgetmenot stats` prints the same statistics the frontend shows, with byte counts in the unit that fits them (`24.6 KB`, `1.2 MB`, 1024 per step) and token figures through the same conversion the routes use; it reads a file rather than a store, so it divides by the documented default of 3.5. `--json` prints raw byte and character counts.
+`--allowed-host` lists every `Host` header value clients use to reach `/mcp`; loopback is always accepted. Session state and open branches are kept indefinitely unless `--context-retention-days` or `--branch-retention-days` is set. How the server behaves towards the agent is the store's own [`config.yml`](#settings), not a flag. `forgetmenot stats` prints the same statistics the frontend shows, with byte counts in the unit that fits them (`24.6 KB`, `1.2 MB`, 1024 per step) and token figures through the same conversion the routes use; it reads a file rather than a store, so it divides by the documented default of 3.5. `--json` prints raw byte and character counts. `forgetmenot export` streams rows from `--table activations|hook_events|trigger_fires|deliveries|tool_calls` (default `activations`) as NDJSON to stdout in bounded batches, with `--from`, `--to`, `--session`, `--scope`, `--memory`, `--exclude-subagents`, and `--include-messages`.
 
 The scope activation log is on by default. It stores, in the statistics database, the full text of every message that turned a scope on: the user's prompt, the assistant's message, the tool input or the tool result as the trigger matched it, after the `tool_result_match_limit` cut. `--no-activation-log` turns recording off; entries already stored are kept, and the two activation tools answer that the log is turned off on this server. `--activation-log-retention-days <N>` deletes entries older than N days, and then every stored message no remaining entry refers to; without it entries are kept forever. The deletion runs with the other housekeeping after context changes and at start, whether or not recording is on.
 
