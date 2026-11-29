@@ -14,7 +14,12 @@ import {
 // the server has moved past is shown as a conflict rather than swallowed.
 
 const doc: SettingsDoc = {
-  settings: { reminder_tokens: 20000, interrupt_exempt_tools: ['Read'], characters_per_token: 4 },
+  settings: {
+    reminder_tokens: 20000,
+    interrupt_exempt_tools: ['Read'],
+    characters_per_token: 4,
+    mode_setting: 'fast',
+  },
   version: 'a'.repeat(40),
   schema: [
     {
@@ -47,6 +52,13 @@ const doc: SettingsDoc = {
       default: 3.5,
       description: 'Characters one token is worth',
     },
+    {
+      key: 'mode_setting',
+      type: 'enum',
+      options: ['off', 'fast', 'thorough'],
+      default: 'off',
+      description: 'An enumerated behaviour setting',
+    },
   ],
 };
 
@@ -56,6 +68,7 @@ test('a type the schema uses has no control on the page', () => {
   expect(controlFor('number')).toBe('number');
   expect(controlFor('bool')).toBe('switch');
   expect(controlFor('list of strings')).toBe('tags');
+  expect(controlFor('enum')).toBe('select');
   for (const row of doc.schema) expect(controlFor(row.type)).not.toBeNull();
 });
 
@@ -67,10 +80,17 @@ test('a key the file does not set is shown as unset instead of as its default', 
     'interrupt_exempt_tools',
     'tool_result_match_limit',
     'characters_per_token',
+    'mode_setting',
   ]);
   expect(rows[0]).toMatchObject({ value: 20000, isDefault: false, control: 'number-or-off' });
   expect(rows[1]).toMatchObject({ value: true, isDefault: true, control: 'switch' });
   expect(rows[2]).toMatchObject({ value: ['Read'], isDefault: false, control: 'tags' });
+  expect(rows[5]).toMatchObject({
+    value: 'fast',
+    isDefault: false,
+    control: 'select',
+    options: ['off', 'fast', 'thorough'],
+  });
 });
 
 test('an empty number field reads as zero rather than as off', () => {
@@ -148,10 +168,17 @@ test('the page is built from a list of keys of its own rather than from the sche
     'interrupt_exempt_tools',
     'tool_result_match_limit',
     'characters_per_token',
+    'mode_setting',
   ]);
   expect(element.querySelectorAll('sl-switch')).toHaveLength(1);
   expect(element.querySelectorAll('fmn-tag-field')).toHaveLength(1);
   expect(element.querySelectorAll('sl-input[type="number"]')).toHaveLength(3);
+  const selects = element.querySelectorAll('sl-select');
+  expect(selects).toHaveLength(1);
+  const options = [...selects[0]!.querySelectorAll('sl-option')].map((opt) =>
+    opt.getAttribute('value'),
+  );
+  expect(options).toEqual(['off', 'fast', 'thorough']);
   // Nothing has changed yet, so there is nothing to commit.
   expect(element.querySelector('fmn-commit-bar')).toBeNull();
 });
@@ -217,5 +244,34 @@ test('the number control cuts the fraction off a setting that is a fraction', as
   expect(putSetting).toHaveBeenCalledWith(
     'characters_per_token',
     expect.objectContaining({ value: 3.5 }),
+  );
+});
+
+test('selecting a new option on an enum setting sends that string value on save', async () => {
+  putSetting.mockResolvedValue({ kind: 'written', response: { commit_oid: 'c', version: 'b' } });
+
+  const element = document.createElement('fmn-settings-view');
+  document.body.append(element);
+  await settle(element);
+
+  const select = element.querySelector('sl-select');
+  expect(select, 'the enum setting must render a select control').not.toBeNull();
+  select!.value = 'thorough';
+  select!.dispatchEvent(new CustomEvent('sl-change', { bubbles: true }));
+  await settle(element);
+
+  const bar = element.querySelector('fmn-commit-bar');
+  expect(bar, 'changing an enum setting must offer to save').not.toBeNull();
+  bar?.dispatchEvent(
+    new CustomEvent('fmn-commit-change', {
+      detail: { commitTitle: 'use thorough mode', commitBody: '' },
+    }),
+  );
+  bar?.dispatchEvent(new CustomEvent('fmn-save'));
+  await settle(element);
+
+  expect(putSetting).toHaveBeenCalledWith(
+    'mode_setting',
+    expect.objectContaining({ value: 'thorough' }),
   );
 });

@@ -15,7 +15,8 @@ use forgetmenot_server::stats::{
 };
 use forgetmenot_server::store::catalog::Catalog;
 use forgetmenot_server::store::git::GitRepo;
-use forgetmenot_server::store::settings::DEFAULT_CHARACTERS_PER_TOKEN;
+use forgetmenot_server::store::migrate::{self, FormatStatus};
+use forgetmenot_server::store::settings::{DEFAULT_CHARACTERS_PER_TOKEN, SETTINGS_PATH};
 use forgetmenot_server::store::validate::validate;
 use serde::Serialize;
 
@@ -36,6 +37,12 @@ enum Command {
     Serve(ServeArgs),
     /// Report every problem in a store, and its counts when there are none.
     Check {
+        /// Directory of the store's git repository.
+        #[arg(long, value_name = "PATH")]
+        store: PathBuf,
+    },
+    /// Migrate a store repository to the current format version.
+    Migrate {
         /// Directory of the store's git repository.
         #[arg(long, value_name = "PATH")]
         store: PathBuf,
@@ -117,6 +124,7 @@ impl ServeArgs {
 fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Check { store } => check(&store),
+        Command::Migrate { store } => migrate_store(&store),
         Command::Serve(arguments) => serve(arguments.into_config()),
         Command::Stats(arguments) => stats(&arguments),
     }
@@ -177,6 +185,22 @@ fn check(store_path: &Path) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let mut needs_migration = false;
+    match migrate::inspect(&repository) {
+        Ok(FormatStatus::Current(_)) => {}
+        Ok(FormatStatus::NeedsMigration { found, current }) => {
+            println!(
+                "{SETTINGS_PATH}: store format_version is {found}, expected {current}; \
+                 run `forgetmenot migrate --store {}`",
+                store_path.display()
+            );
+            needs_migration = true;
+        }
+        Err(error) => {
+            println!("{SETTINGS_PATH}: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
     let catalog = match Catalog::load(&repository) {
         Ok(catalog) => catalog,
         Err(error) => {
@@ -191,7 +215,7 @@ fn check(store_path: &Path) -> ExitCode {
     for warning in report.warnings() {
         println!("{}: warning: {warning}", warning.path());
     }
-    if report.has_errors() {
+    if report.has_errors() || needs_migration {
         for error in report.errors() {
             println!("{}: {error}", error.path());
         }
@@ -202,6 +226,44 @@ fn check(store_path: &Path) -> ExitCode {
     println!("memories: {}", catalog.memories().len());
     println!("triggers: {}", catalog.triggers().len());
     ExitCode::SUCCESS
+}
+
+/// Upgrade a store repository to the current format version in one commit.
+fn migrate_store(store_path: &Path) -> ExitCode {
+    if !store_path.exists() {
+        eprintln!("{}: no such directory", store_path.display());
+        return ExitCode::FAILURE;
+    }
+    let repository = match GitRepo::open(store_path) {
+        Ok(repository) => repository,
+        Err(error) => {
+            eprintln!("{}: {error}", store_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    match migrate::to_current(&repository) {
+        Ok(None) => {
+            println!(
+                "store is already at format_version {}",
+                migrate::CURRENT_VERSION
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(Some(report)) => {
+            println!(
+                "migrated store from v{} to v{} (commit {})",
+                report.from_version, report.to_version, report.commit_oid
+            );
+            for (title, summary) in report.applied_steps {
+                println!("  - {title}: {summary}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{}: {error}", store_path.display());
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// What to report and in which form.

@@ -19,6 +19,10 @@ use yaml_serde::{Mapping, Value as Yaml};
 /// The settings file, at the root of the store.
 pub const SETTINGS_PATH: &str = "config.yml";
 
+/// Server-owned format version key in `config.yml`, maintained by store
+/// migrations and never editable through settings writes.
+pub const FORMAT_VERSION_KEY: &str = "format_version";
+
 /// The bytes of a tool result matched against triggers unless the store says
 /// otherwise. Matching is linear in the text, so a 10 MB file read must not cost
 /// a 10 MB regex pass on the hot path.
@@ -52,10 +56,12 @@ pub enum SettingType {
     Number,
     Boolean,
     StringList,
+    /// One of a fixed set of string values.
+    Enum(&'static [&'static str]),
 }
 
 impl SettingType {
-    /// The name the schema and every refusal use.
+    /// The name the schema reports for this setting type.
     pub fn as_str(self) -> &'static str {
         match self {
             SettingType::IntegerOrNull => "integer or null",
@@ -63,13 +69,27 @@ impl SettingType {
             SettingType::Number => "number",
             SettingType::Boolean => "bool",
             SettingType::StringList => "list of strings",
+            SettingType::Enum(_) => "enum",
+        }
+    }
+
+    /// The allowed values when this type is an enum, `None` otherwise.
+    pub fn options(self) -> Option<&'static [&'static str]> {
+        match self {
+            SettingType::Enum(options) => Some(options),
+            _ => None,
         }
     }
 }
 
 impl std::fmt::Display for SettingType {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.as_str())
+        match self {
+            SettingType::Enum(options) => {
+                write!(formatter, "one of {}", options.join(", "))
+            }
+            other => formatter.write_str(other.as_str()),
+        }
     }
 }
 
@@ -285,7 +305,7 @@ impl Settings {
         let expected = key.value_type();
         let mismatch = || TypeMismatch {
             expected,
-            found: describe_json(value),
+            found: describe_mismatch_value(expected, value),
         };
         match key {
             SettingKey::ReminderTokens => {
@@ -390,6 +410,8 @@ pub enum SettingsError {
 /// The settings one revision of the store holds.
 #[derive(Clone, Debug, Default)]
 pub struct SettingsFile {
+    /// Store format version declared by `format_version`, or 0 when absent.
+    pub format_version: u32,
     /// The settings in force: the file's keys over the defaults.
     pub settings: Settings,
     /// The file's own entries, kept so that writing one key leaves the rest of
@@ -412,15 +434,32 @@ pub fn parse(bytes: &[u8]) -> Result<(SettingsFile, Vec<SettingProblem>), Settin
         Yaml::Mapping(mapping) => mapping,
         other => {
             return Err(SettingsError::NotAMapping(
-                describe_yaml(&other).to_string(),
+                describe_yaml_value(&other).to_string(),
             ));
         }
     };
 
+    let mut format_version = 0u32;
     let mut settings = Settings::default();
     let mut problems = Vec::new();
     for (name, value) in &entries {
         let name = key_text(name);
+        if name == FORMAT_VERSION_KEY {
+            match super::migrate::parse_format_version_yaml(value) {
+                Ok(version) => format_version = version,
+                Err(_) => {
+                    let json = json_of_yaml(value);
+                    problems.push(SettingProblem::WrongType {
+                        key: name,
+                        mismatch: TypeMismatch {
+                            expected: SettingType::Integer,
+                            found: describe_json(&json),
+                        },
+                    });
+                }
+            }
+            continue;
+        }
         let Some(key) = SettingKey::parse(&name) else {
             problems.push(SettingProblem::UnknownKey { key: name });
             continue;
@@ -432,7 +471,14 @@ pub fn parse(bytes: &[u8]) -> Result<(SettingsFile, Vec<SettingProblem>), Settin
             });
         }
     }
-    Ok((SettingsFile { settings, entries }, problems))
+    Ok((
+        SettingsFile {
+            format_version,
+            settings,
+            entries,
+        },
+        problems,
+    ))
 }
 
 /// The file text for a set of entries, which is what a write commits.
@@ -507,6 +553,16 @@ fn strings(value: &Json) -> Option<Vec<String>> {
 }
 
 /// What a value is, named as a refusal names it.
+fn describe_mismatch_value(expected: SettingType, value: &Json) -> String {
+    if matches!(expected, SettingType::Enum(_))
+        && let Json::String(text) = value
+    {
+        return format!("`{text}`");
+    }
+    describe_json(value)
+}
+
+/// What a value is, named as a refusal names it.
 fn describe_json(value: &Json) -> String {
     match value {
         Json::Null => "null".to_string(),
@@ -518,7 +574,7 @@ fn describe_json(value: &Json) -> String {
     }
 }
 
-fn describe_yaml(value: &Yaml) -> &'static str {
+pub(crate) fn describe_yaml_value(value: &Yaml) -> &'static str {
     match value {
         Yaml::Null => "null",
         Yaml::Bool(_) => "a bool",
@@ -706,5 +762,44 @@ mod tests {
         assert!(settings.interrupts(Some("read")));
         assert!(settings.interrupts(Some("Bash")));
         assert!(!settings.interrupts(None));
+    }
+
+    /// Detects `format_version` being flagged as an unknown setting or failing
+    /// to preserve its value in `SettingsFile`.
+    #[test]
+    fn format_version_is_parsed_as_server_owned_metadata_and_not_an_unknown_setting() {
+        let (file, problems) =
+            parse(b"format_version: 2\nreminder_tokens: 1000\n").expect("parses");
+        assert_eq!(problems, Vec::new(), "format_version must not be an error");
+        assert_eq!(file.format_version, 2);
+        assert_eq!(file.settings.reminder_tokens, Some(1000));
+        assert!(
+            SettingKey::parse(FORMAT_VERSION_KEY).is_none(),
+            "format_version must not be exposed as an editable SettingKey"
+        );
+
+        let (_, bad_problems) = parse(b"format_version: two\n").expect("parses");
+        assert!(
+            matches!(
+                bad_problems.as_slice(),
+                [SettingProblem::WrongType { key, mismatch }]
+                    if key == FORMAT_VERSION_KEY && mismatch.expected == SettingType::Integer
+            ),
+            "a non-integer format_version must be reported, got {bad_problems:?}"
+        );
+    }
+
+    /// Detects `SettingType::Enum` losing its option list or formatting badly
+    /// in schema and validation error messages.
+    #[test]
+    fn setting_type_enum_reports_schema_type_options_and_display() {
+        let ty = SettingType::Enum(&["never", "new_only", "new_and_changed"]);
+        assert_eq!(ty.as_str(), "enum");
+        assert_eq!(
+            ty.options(),
+            Some(["never", "new_only", "new_and_changed"].as_slice())
+        );
+        assert_eq!(ty.to_string(), "one of never, new_only, new_and_changed");
+        assert_eq!(SettingType::Boolean.options(), None);
     }
 }

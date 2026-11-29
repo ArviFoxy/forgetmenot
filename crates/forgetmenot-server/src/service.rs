@@ -22,6 +22,7 @@ use crate::store::git::{
     LandAttempt,
 };
 use crate::store::memory::MemoryDocument;
+use crate::store::migrate::{self, MigrateError};
 use crate::store::scope::ScopeDocument;
 use crate::store::settings::SETTINGS_PATH;
 use crate::store::validate::{self, ValidationError};
@@ -40,6 +41,8 @@ pub const LAND_ATTEMPTS: usize = 5;
 pub enum StoreError {
     #[error(transparent)]
     Git(#[from] GitError),
+    #[error(transparent)]
+    Migrate(#[from] MigrateError),
     #[error(transparent)]
     Load(#[from] LoadError),
     /// The blocking task the git work runs in did not finish, which happens
@@ -117,6 +120,14 @@ impl Store {
         let path = path.to_path_buf();
         let (repository, catalog) = tokio::task::spawn_blocking(move || {
             let repository = GitRepo::open_or_init(&path)?;
+            if let Some(report) = migrate::to_current(&repository)? {
+                tracing::info!(
+                    from = report.from_version,
+                    to = report.to_version,
+                    commit = %report.commit_oid,
+                    "migrated store format"
+                );
+            }
             let catalog = Catalog::load(&repository)?;
             Ok::<_, StoreError>((repository, catalog))
         })
@@ -744,6 +755,12 @@ fn load_error_as_git(error: LoadError) -> GitError {
         LoadError::Triggers(error) => GitError::Git(git2::Error::from_str(&format!(
             "the trigger index could not be compiled: {error}"
         ))),
+        LoadError::NewerFormatVersion { found, supported } => {
+            GitError::Git(git2::Error::from_str(&format!(
+                "store format_version {found} is newer than this server supports ({supported}); \
+                 upgrade forgetmenot"
+            )))
+        }
     }
 }
 

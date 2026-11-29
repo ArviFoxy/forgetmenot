@@ -13,7 +13,10 @@ use crate::service::{WriteError, is_valid_message_title};
 use crate::store::branch::BranchName;
 use crate::store::catalog::Catalog;
 use crate::store::git;
-use crate::store::settings::{self, KEYS, SETTINGS_PATH, SettingKey, SettingProblem};
+use crate::store::migrate;
+use crate::store::settings::{
+    self, FORMAT_VERSION_KEY, KEYS, SETTINGS_PATH, SettingKey, SettingProblem,
+};
 
 use super::{
     CurrentDocument, OperationError, UNREADABLE_BASE_VERSION, ValidationMessage, WriteOutcome,
@@ -39,6 +42,9 @@ pub struct SettingSchemaRow {
     pub key: String,
     #[serde(rename = "type")]
     pub value_type: String,
+    /// Allowed values when `type` is `"enum"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<String>>,
     /// The value in force when no file sets this key.
     pub default: serde_json::Value,
     pub description: String,
@@ -72,6 +78,10 @@ pub fn settings_doc(catalog: &Catalog) -> SettingsDoc {
             .map(|key| SettingSchemaRow {
                 key: key.as_str().to_string(),
                 value_type: key.value_type().as_str().to_string(),
+                options: key
+                    .value_type()
+                    .options()
+                    .map(|options| options.iter().map(|option| (*option).to_string()).collect()),
                 default: defaults.value(key),
                 description: key.description().to_string(),
             })
@@ -101,6 +111,14 @@ pub async fn settings_set(
     request: &SettingsWriteRequest,
     branch: Option<&BranchName>,
 ) -> Result<WriteOutcome, OperationError> {
+    if key == FORMAT_VERSION_KEY {
+        return Err(OperationError::invalid(
+            SETTINGS_PATH,
+            &format!(
+                "`{FORMAT_VERSION_KEY}` is managed by store migrations and cannot be set directly"
+            ),
+        ));
+    }
     let Some(key) = SettingKey::parse(key) else {
         return Err(OperationError::invalid(
             SETTINGS_PATH,
@@ -124,6 +142,16 @@ pub async fn settings_set(
     };
 
     let mut entries = catalog.settings_entries().clone();
+    let version_key = yaml_serde::Value::String(FORMAT_VERSION_KEY.to_string());
+    if current.is_none()
+        && let Some(version) = migrate::version_for_new_config()
+        && !entries.contains_key(&version_key)
+    {
+        entries.insert(
+            version_key,
+            yaml_serde::Value::Number(u64::from(version).into()),
+        );
+    }
     entries.insert(
         yaml_serde::Value::String(key.as_str().to_string()),
         settings::yaml_of_json(&request.value),

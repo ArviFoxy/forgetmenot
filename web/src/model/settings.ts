@@ -5,7 +5,7 @@
 import type { SettingSchemaRow, SettingType, SettingValue, SettingsDoc } from '../api/types';
 
 /** The control a value of this type is changed with. */
-export type ControlKind = 'number-or-off' | 'number' | 'switch' | 'tags';
+export type ControlKind = 'number-or-off' | 'number' | 'switch' | 'tags' | 'select';
 
 const controls: Record<SettingType, ControlKind> = {
   'integer or null': 'number-or-off',
@@ -13,6 +13,7 @@ const controls: Record<SettingType, ControlKind> = {
   number: 'number',
   bool: 'switch',
   'list of strings': 'tags',
+  enum: 'select',
 };
 
 /**
@@ -29,6 +30,8 @@ export interface SettingRow {
   description: string;
   type: SettingType;
   control: ControlKind | null;
+  /** Allowed values when `type` is `'enum'`, empty otherwise. */
+  options: string[];
   /** The value in force: the file's when it sets the key, else the default. */
   value: SettingValue;
   isDefault: boolean;
@@ -43,6 +46,7 @@ export function settingRows(doc: SettingsDoc): SettingRow[] {
       description: row.description,
       type: row.type,
       control: controlFor(row.type),
+      options: row.options ?? [],
       value: set ? (doc.settings[row.key] ?? null) : row.default,
       isDefault: !set,
     };

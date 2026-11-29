@@ -15,6 +15,7 @@ pub mod catalog;
 pub mod frontmatter;
 pub mod git;
 pub mod memory;
+pub mod migrate;
 pub mod scope;
 pub mod settings;
 pub mod validate;

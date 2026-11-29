@@ -156,6 +156,16 @@ export class FmnSettingsView extends PageElement {
           @fmn-tags-change=${(event: CustomEvent<TagsChange>) =>
             this.set(row.key, event.detail.value)}
         ></fmn-tag-field>`;
+      case 'select':
+        return html`<sl-select
+          class="setting-control"
+          size="small"
+          value=${typeof value === 'string' ? value : ''}
+          @sl-change=${(event: Event) =>
+            this.set(row.key, (event.target as HTMLSelectElement).value)}
+        >
+          ${row.options.map((option) => html`<sl-option value=${option}>${option}</sl-option>`)}
+        </sl-select>`;
       default:
         // A type this page does not know: shown, not guessed at.
         return html`<code class="setting-control">${settingText(value)}</code>`;

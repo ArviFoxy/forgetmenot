@@ -103,13 +103,16 @@ export type SettingType =
   | 'integer'
   | 'number'
   | 'bool'
-  | 'list of strings';
+  | 'list of strings'
+  | 'enum';
 
-export type SettingValue = number | boolean | string[] | null;
+export type SettingValue = number | boolean | string | string[] | null;
 
 export interface SettingSchemaRow {
   key: string;
   type: SettingType;
+  /** Allowed values when `type` is `'enum'`. */
+  options?: string[];
   /** The value in force when the store's file sets nothing. */
   default: SettingValue;
   description: string;

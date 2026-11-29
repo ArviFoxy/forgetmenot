@@ -26,6 +26,11 @@ pub enum LoadError {
     Git(#[from] GitError),
     #[error("the trigger index could not be compiled: {0}")]
     Triggers(#[from] regex::Error),
+    #[error(
+        "store format_version {found} is newer than this server supports ({supported}); \
+         upgrade forgetmenot"
+    )]
+    NewerFormatVersion { found: u32, supported: u32 },
 }
 
 /// One memory in the catalog.
@@ -107,6 +112,12 @@ impl Catalog {
                 settings_version = Some(entry.blob_oid);
                 match super::settings::parse(&entry.bytes) {
                     Ok((file, problems)) => {
+                        if file.format_version > super::migrate::CURRENT_VERSION {
+                            return Err(LoadError::NewerFormatVersion {
+                                found: file.format_version,
+                                supported: super::migrate::CURRENT_VERSION,
+                            });
+                        }
                         settings = file;
                         load_errors.extend(
                             problems
@@ -204,6 +215,11 @@ impl Catalog {
             load_errors,
             load_warnings,
         })
+    }
+
+    /// The store format version declared in `config.yml`, or 0 when absent.
+    pub fn format_version(&self) -> u32 {
+        self.settings.format_version
     }
 
     /// The behaviour settings in force at this revision.

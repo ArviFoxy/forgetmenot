@@ -1741,6 +1741,51 @@ fn writing_a_setting_creates_the_file_and_a_write_from_a_stale_version_is_refuse
     );
 }
 
+/// Detects `settings_set` allowing callers to edit the server-owned
+/// `format_version` key, or dropping `format_version` when updating another
+/// setting.
+#[test]
+fn settings_set_refuses_format_version_and_preserves_it_on_other_writes() {
+    let mut files = example_store_without_settings();
+    files.push((
+        "config.yml".to_string(),
+        Some(b"format_version: 0\nreminder_tokens: 10000\n".to_vec()),
+    ));
+    let server = TestServer::start(files, |_| {});
+    let state = server.state();
+
+    let refused = server
+        .run(operations::settings::settings_set(
+            &state,
+            "format_version",
+            &settings_write(json!(99), None, "try to overwrite format_version"),
+            None,
+        ))
+        .expect_err("format_version must not be writable through settings_set");
+    assert!(
+        matches!(refused, OperationError::Invalid { .. }),
+        "expected Invalid refusal for format_version, got {refused}"
+    );
+
+    server
+        .run(operations::settings::settings_set(
+            &state,
+            "reminder_tokens",
+            &settings_write(json!(20_000), None, "update reminder tokens"),
+            None,
+        ))
+        .expect("updating a normal setting succeeds");
+
+    let catalog = server.run(state.store.snapshot()).expect("snapshot");
+    assert_eq!(
+        catalog
+            .settings_entries()
+            .get(yaml_serde::Value::String("format_version".to_string())),
+        Some(&yaml_serde::Value::Number(0u64.into())),
+        "format_version in config.yml must be preserved across other settings writes"
+    );
+}
+
 /// Detects a settings change on a branch that changes how sessions behave
 /// before it lands, and one that does not take effect once it has: the settings
 /// are part of the store, so a branch has to hold them back exactly as it holds

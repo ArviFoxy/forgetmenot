@@ -1293,3 +1293,72 @@ fn check_exits_one_and_names_the_file_holding_a_bad_regex() {
         "check did not name the broken file:\n{stdout}"
     );
 }
+
+/// Detects `check` or `migrate` accepting a store whose `format_version` is
+/// newer than this binary supports.
+#[test]
+fn check_and_migrate_fail_fast_on_a_newer_store_format_version() {
+    let store = store_with(&[("config.yml", b"format_version: 999\n")]);
+
+    let check_out = run_check(store.path());
+    assert_eq!(
+        check_out.status.code(),
+        Some(1),
+        "check must exit 1 on a newer format_version"
+    );
+    let check_stdout = String::from_utf8_lossy(&check_out.stdout);
+    assert!(
+        check_stdout.contains("format_version") && check_stdout.contains("999"),
+        "check must report the newer format_version:\n{check_stdout}"
+    );
+
+    let migrate_out = Command::new(binary_path())
+        .arg("migrate")
+        .arg("--store")
+        .arg(store.path())
+        .output()
+        .expect("migrate runs");
+    assert_eq!(
+        migrate_out.status.code(),
+        Some(1),
+        "migrate must exit 1 on a newer format_version"
+    );
+    let migrate_stderr = String::from_utf8_lossy(&migrate_out.stderr);
+    assert!(
+        migrate_stderr.contains("format_version") && migrate_stderr.contains("999"),
+        "migrate must report the newer format_version:\n{migrate_stderr}"
+    );
+}
+
+/// Detects `forgetmenot migrate` failing or modifying an already-current store.
+#[test]
+fn migrate_succeeds_as_a_no_op_on_an_up_to_date_store() {
+    use forgetmenot_server::store::git::GitRepo;
+
+    let store = example_store();
+    let head_before = GitRepo::open(store.path())
+        .expect("repo opens")
+        .head_oid()
+        .expect("head");
+
+    let output = Command::new(binary_path())
+        .arg("migrate")
+        .arg("--store")
+        .arg(store.path())
+        .output()
+        .expect("migrate runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "migrate must exit 0 on an up-to-date store:\nstdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let head_after = GitRepo::open(store.path())
+        .expect("repo opens")
+        .head_oid()
+        .expect("head");
+    assert_eq!(
+        head_before, head_after,
+        "migrate must make no commit when the store is already current"
+    );
+}
