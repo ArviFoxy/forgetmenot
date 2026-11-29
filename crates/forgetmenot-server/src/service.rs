@@ -593,11 +593,22 @@ impl Store {
                     // The commit object exists but no reference names it yet, so
                     // the merged store can be read and validated before anything
                     // is published, and refusing it changes nothing.
+                    //
+                    // Only errors introduced by the branch block landing: a
+                    // pre-existing problem already on `main` must not freeze
+                    // unrelated branches.
                     let catalog = Catalog::load_at(repository, prepared.commit_oid)
                         .map_err(load_error_as_git)?;
                     let report = validate::validate(&catalog);
                     if report.has_errors() {
-                        return Ok(LandStep::Invalid(report.errors().to_vec()));
+                        let base_catalog = Catalog::load_at(repository, prepared.main_head)
+                            .map_err(load_error_as_git)?;
+                        let base_report = validate::validate(&base_catalog);
+                        let introduced =
+                            validate::errors_not_in(base_report.errors(), report.errors());
+                        if !introduced.is_empty() {
+                            return Ok(LandStep::Invalid(introduced));
+                        }
                     }
                     match repository.finish_land(&name, &prepared) {
                         Ok(()) => Ok(LandStep::Landed(prepared.commit_oid)),

@@ -185,7 +185,7 @@ impl ToolServer {
         description = "Memory management family: the shared store of memories, where every write \
                        is one git commit and takes effect in every session the memory's scope \
                        covers. This call only reads. Returns the whole memory as JSON: body, \
-                       description, pinned flag, scope, version, links and backlinks. With session_key \
+                       description, pinned flag, scope and version. With session_key \
                        the body counts as delivered to that session, so the next hook event does \
                        not repeat it until it changes."
     )]
@@ -442,10 +442,7 @@ impl ToolServer {
 
     #[tool(
         description = "Memory management family: move one memory in the shared store to another \
-                       id, as one git commit authored by session_key. Every [[link]] to it in \
-                       every other memory is rewritten in the same commit, so no version of the \
-                       store has the file moved and the links left behind. The new id has to be \
-                       free."
+                       id, as one git commit authored by session_key. The new id has to be free."
     )]
     async fn memory_rename(
         &self,

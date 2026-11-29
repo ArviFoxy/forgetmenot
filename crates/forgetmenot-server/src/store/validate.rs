@@ -71,23 +71,6 @@ pub enum ValidationError {
     #[error("would be a second memory with the id `{id}`")]
     DuplicateMemoryId { path: String, id: MemoryId },
 
-    #[error("links to `{target}`, which is not a memory in this store")]
-    MissingLinkTarget {
-        path: String,
-        memory: MemoryId,
-        target: String,
-    },
-
-    #[error(
-        "links to `{target}`, which belongs to session silo `{silo}`; only memories in that silo may link to it"
-    )]
-    LinkCrossesSessionSilo {
-        path: String,
-        memory: MemoryId,
-        target: MemoryId,
-        silo: String,
-    },
-
     #[error("is a session memory, so its scope must be `{expected}`, not `{found}`")]
     SessionMemoryScope {
         path: String,
@@ -122,8 +105,6 @@ impl ValidationError {
             | ValidationError::MemoryNameMismatch { path, .. }
             | ValidationError::UnknownScope { path, .. }
             | ValidationError::DuplicateMemoryId { path, .. }
-            | ValidationError::MissingLinkTarget { path, .. }
-            | ValidationError::LinkCrossesSessionSilo { path, .. }
             | ValidationError::SessionMemoryScope { path, .. }
             | ValidationError::UnknownSetting { path, .. }
             | ValidationError::BadSettingValue { path, .. } => path,
@@ -244,6 +225,38 @@ pub fn validate(catalog: &Catalog) -> ValidationReport {
     report
 }
 
+/// Errors present in `candidate` that were not already present in `base`.
+///
+/// Computed by multiset difference so that pre-existing broken files on `main`
+/// do not block unrelated branches from landing, while introducing a new error
+/// — including a second copy of an existing error, or breaking an untouched
+/// document by removing a scope it still references — is still caught.
+pub fn introduced_errors(base: &Catalog, candidate: &Catalog) -> Vec<ValidationError> {
+    let base_report = validate(base);
+    let candidate_report = validate(candidate);
+    errors_not_in(base_report.errors(), candidate_report.errors())
+}
+
+/// The multiset difference `candidate \ base`, preserving `candidate`'s order.
+pub fn errors_not_in(
+    base: &[ValidationError],
+    candidate: &[ValidationError],
+) -> Vec<ValidationError> {
+    if base.is_empty() {
+        return candidate.to_vec();
+    }
+    let mut remaining: Vec<&ValidationError> = base.iter().collect();
+    let mut introduced = Vec::new();
+    for error in candidate {
+        if let Some(position) = remaining.iter().position(|existing| *existing == error) {
+            remaining.swap_remove(position);
+        } else {
+            introduced.push(error.clone());
+        }
+    }
+    introduced
+}
+
 /// Whether a write creates a document or replaces the one already at its path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteMode {
@@ -273,16 +286,15 @@ pub enum Candidate<'a> {
 /// are checked: by this write, or by the land of the branch it is written to.
 ///
 /// A branch is a transaction. Nothing reads the revisions it holds before it
-/// lands, and `land_branch` validates the whole merged tree and refuses to land
-/// an inconsistent one, so the landed tree is what has to be consistent. A set
-/// of memories that link to each other has no write order in which every
-/// intermediate revision resolves every link, so checking those rules per write
-/// on a branch would make such a set impossible to write at all.
+/// lands, and `land_branch` checks that the merged tree introduces no
+/// validation errors before publishing it. Scopes that imply each other, or a
+/// memory written before its scope file on the same branch, cannot satisfy
+/// cross-document rules in every intermediate commit, so checking those rules
+/// per write on a branch would block valid transactions.
 ///
 /// The rules this governs are the ones answered from other files:
-/// [`ValidationError::UnknownScope`], [`ValidationError::UnknownImpliesTarget`],
-/// [`ValidationError::MissingLinkTarget`] and
-/// [`ValidationError::LinkCrossesSessionSilo`]. Every rule one document answers
+/// [`ValidationError::UnknownScope`] and
+/// [`ValidationError::UnknownImpliesTarget`]. Every rule one document answers
 /// by itself is checked by every write, on a branch as on `main`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CrossDocumentRules {
@@ -302,8 +314,8 @@ impl CrossDocumentRules {
 /// Validate one document against the current catalog.
 ///
 /// This is the check the write path runs before committing: rules that involve
-/// other files (unknown scopes, link targets, the session silo) are answered
-/// from `catalog`, and the candidate itself is not in it yet. `cross_document`
+/// other files (unknown scopes and `implies` targets) are answered from
+/// `catalog`, and the candidate itself is not in it yet. `cross_document`
 /// says whether those rules are answered here or at landing.
 pub fn validate_write(
     catalog: &Catalog,
@@ -399,7 +411,7 @@ fn validate_memory_document(
 ) {
     let id = &document.id;
     // `name` is what a person sees and what the file claims to be; the id is
-    // what every link and every API call resolves by. They have to agree.
+    // what every API call resolves by. They have to agree.
     if document.name() != id.name() {
         report.push(ValidationError::MemoryNameMismatch {
             path: path.to_string(),
@@ -421,9 +433,7 @@ fn validate_memory_document(
         });
     }
     if let Some((machine, session_id)) = id.session_key().and_then(|key| key.split_once('/')) {
-        // A memory in a silo belongs to the session that owns the silo; any
-        // other scope would deliver its notes to contexts that cannot see the
-        // memories it links to.
+        // A memory in a silo belongs to the session that owns the silo.
         let expected = ScopeId::session(machine, session_id);
         if document.scope() != &expected {
             report.push(ValidationError::SessionMemoryScope {
@@ -434,48 +444,6 @@ fn validate_memory_document(
             });
         }
     }
-    if !cross_document.are_checked() {
-        // Whether a link resolves and whether it crosses a silo are questions
-        // only the other files answer, so a branch write leaves both to the
-        // land, where the whole tree is there to answer them.
-        return;
-    }
-    for target in document.links() {
-        match resolve_link(catalog, id, &target) {
-            None => report.push(ValidationError::MissingLinkTarget {
-                path: path.to_string(),
-                memory: id.clone(),
-                target,
-            }),
-            Some(resolved) => {
-                if let Some(silo) = resolved.session_silo()
-                    && id.session_silo() != Some(silo)
-                {
-                    report.push(ValidationError::LinkCrossesSessionSilo {
-                        path: path.to_string(),
-                        memory: id.clone(),
-                        target: resolved.clone(),
-                        silo: silo.to_string(),
-                    });
-                }
-            }
-        }
-    }
-}
-
-/// The memory a `[[target]]` in `from` refers to.
-///
-/// From inside a session silo a bare name means the memory of that name in the
-/// same silo, which is what a session note writing about its own siblings
-/// intends; otherwise the target is a memory id.
-pub fn resolve_link(catalog: &Catalog, from: &MemoryId, target: &str) -> Option<MemoryId> {
-    if let Some(sibling) = from.sibling_in_silo(target)
-        && catalog.file_memory(&sibling).is_some()
-    {
-        return Some(sibling);
-    }
-    let direct = MemoryId::new(target);
-    catalog.file_memory(&direct).map(|entry| entry.id.clone())
 }
 
 /// Whether `scope` exists: implicit scopes always do, others need a file.

@@ -1,6 +1,5 @@
-// The edit in progress on one memory, and the two rules its save follows:
-// an untouched body is written back byte for byte, and `[[name]]` links survive the
-// editor's serializer.
+// The edit in progress on one memory, and the rule its save follows: an untouched
+// body is written back byte for byte.
 
 import type { MemoryDoc, MemorySource, ValidationError } from '../api/types';
 
@@ -43,21 +42,12 @@ export function draftOf(doc: MemoryDoc): MemoryDraft {
 }
 
 /**
- * A markdown serializer escapes a leading `[` because it could start a link, which
- * would turn a wiki link into `\[\[name]]` and break it. The escapes are taken back
- * out here, so a body that mentions `[[name]]` keeps mentioning it.
- */
-export function restoreWikiLinks(markdown: string): string {
-  return markdown.replace(/\\\[\\\[([^\n[\]]+?)\\?\]\\?\]/g, '[[$1]]');
-}
-
-/**
  * The markdown the editor holds, tidied: the editor keeps an empty paragraph at the
  * end of the document to click into, and that serializes as `<br />`, which is not
  * something anybody typed. Runs of blank lines are collapsed for the same reason.
  */
 export function fromEditor(markdown: string): string {
-  const withoutBreaks = restoreWikiLinks(markdown)
+  const withoutBreaks = markdown
     .split('\n')
     .filter((line) => line.trim() !== '<br />')
     .join('\n');

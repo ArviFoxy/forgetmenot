@@ -47,8 +47,7 @@ metadata:
 The bench notes, the parts catalogue and the test log all live in the workshop
 binder; nothing in it is online.
 
-Stage numbering is written up separately in [[rocket-stages]]. A link written as
-`[[name]]` inside a code span, like this one, is not a link.
+Stage numbering is written up separately under rocket stages.
 ";
 
 /// Run the scripted sequence and hand back the server it ran against.

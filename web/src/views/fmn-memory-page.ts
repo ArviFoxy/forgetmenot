@@ -46,8 +46,6 @@ export function blankMemory(scope: string): MemoryDoc {
     author: null,
     body: '',
     version: '',
-    links: [],
-    backlinks: [],
     last_commit: null,
   };
 }
@@ -392,32 +390,6 @@ export class FmnMemoryPage extends PageElement {
             html`<span class="value-mono">${doc.modified ?? '—'}</span>`,
           )}
             ${this.renderStatic('Version', html`<code>${doc.version}</code>`)}
-            ${this.renderStatic(
-        'Links',
-        doc.links.length === 0
-          ? html`<span class="empty">none</span>`
-          : html`<span class="chips"
-              >${doc.links.map(
-                (name) =>
-                  html`<a href=${paths.memory(name)}
-                    ><sl-badge variant="neutral" pill>${name}</sl-badge></a
-                  >`,
-              )}</span
-            >`,
-      )}
-      ${this.renderStatic(
-        'Backlinks',
-        doc.backlinks.length === 0
-          ? html`<span class="empty">none</span>`
-          : html`<span class="chips"
-              >${doc.backlinks.map(
-                (name) =>
-                  html`<a href=${paths.memory(name)}
-                    ><sl-badge variant="neutral" pill>${name}</sl-badge></a
-                  >`,
-              )}</span
-            >`,
-      )}
             <div class="field">
         <sl-details summary="Delete" ?open=${this.deleteOpen}>
           <p class="muted">The file is removed in a commit; the history keeps it.</p>

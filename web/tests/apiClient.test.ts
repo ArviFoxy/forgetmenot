@@ -53,8 +53,6 @@ const serverDoc: MemoryDoc = {
   author: 'wiki',
   body: '# Widgets\n\nhow widgets are wired\n\nthe version that is on the server\n',
   version: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
-  links: [],
-  backlinks: [],
   last_commit: {
     oid: 'cccccccccccccccccccccccccccccccccccccccc',
     time: '2026-01-02T03:04:05Z',

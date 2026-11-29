@@ -38,8 +38,6 @@ pub struct MemoryEntry {
     /// path and as the delivered version by the state machine.
     pub version: Oid,
     pub document: MemoryDocument,
-    /// The `[[target]]` links of the body, unresolved.
-    pub links: Vec<String>,
 }
 
 impl MemoryEntry {
@@ -142,7 +140,6 @@ impl Catalog {
             } else if let Some(id) = MemoryId::from_repository_path(&entry.path) {
                 match MemoryDocument::parse(id.clone(), &entry.bytes) {
                     Ok(document) => {
-                        let links = document.links();
                         // A file whose legacy list names several scopes is
                         // delivered in the first of them, so the ones it is not
                         // delivered in are reported rather than dropped in
@@ -166,7 +163,6 @@ impl Catalog {
                                 path: entry.path.clone(),
                                 version: entry.blob_oid,
                                 document,
-                                links,
                             },
                         );
                         // Two paths in one tree cannot produce the same id, so
@@ -193,7 +189,7 @@ impl Catalog {
         }
 
         let implied = implies_closures(&scopes);
-        let triggers = compile_triggers(&scopes, &implied, &mut load_errors)?;
+        let triggers = compile_triggers(&scopes, &implied)?;
         let scope_messages = scope_message_entries(&scopes, &memories, &mut load_errors);
 
         Ok(Self {
@@ -236,8 +232,8 @@ impl Catalog {
 
     /// The memory with this id, only if a file in the store holds it.
     ///
-    /// What the version of a path and the target of a `[[link]]` are answered
-    /// from: a scope's message has no file of its own and nothing links to it.
+    /// What the version of a path is answered from: a scope's message has no
+    /// file of its own.
     pub fn file_memory(&self, id: &MemoryId) -> Option<&MemoryEntry> {
         self.memories.get(id)
     }
@@ -370,8 +366,6 @@ fn scope_message_entries(
                 path: entry.path.clone(),
                 version: entry.version,
                 document,
-                // A message is one short text, not a document that links out.
-                links: Vec::new(),
             },
         );
     }
@@ -431,25 +425,17 @@ fn implies_closures(
     closures
 }
 
-/// Compile every trigger of every scope, leaving out the patterns that do not
-/// compile and recording each of them as a validation error.
+/// Compile every valid trigger of every scope, skipping patterns that do not
+/// compile so one bad trigger does not take the rest of the store offline.
+/// Invalid patterns are reported once by `validate::validate_scope_document`.
 fn compile_triggers(
     scopes: &BTreeMap<ScopeId, ScopeEntry>,
     implied: &BTreeMap<ScopeId, BTreeSet<ScopeId>>,
-    load_errors: &mut Vec<ValidationError>,
 ) -> Result<TriggerIndex, regex::Error> {
     let mut builder = TriggerIndexBuilder::new();
     for entry in scopes.values() {
         for trigger in &entry.document.triggers {
-            if let Err(error) = builder.push(entry.id.clone(), trigger) {
-                load_errors.push(ValidationError::InvalidTriggerPattern {
-                    path: entry.path.clone(),
-                    scope: entry.id.clone(),
-                    field: trigger.field(),
-                    pattern: trigger.pattern.clone(),
-                    message: error.to_string(),
-                });
-            }
+            let _ = builder.push(entry.id.clone(), trigger);
         }
     }
     builder.build(implied.clone())

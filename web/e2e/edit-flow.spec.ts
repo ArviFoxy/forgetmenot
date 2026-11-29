@@ -81,20 +81,6 @@ test('a memory whose body nobody touched is written back with the body reformatt
   expect(await storedBody(page, 'reading-list')).toBe(before);
 });
 
-test('a wiki link is escaped when the document is edited somewhere else', async ({ page }) => {
-  const marker = `wiki check ${Date.now()}`;
-  await openMemory(page, 'reading-list');
-  await expect(page.locator('.milkdown .ProseMirror')).toContainText('[[rocket-stages]]');
-
-  await typeAtEnd(page, marker);
-  await save(page, `add ${marker}`);
-
-  const body = await storedBody(page, 'reading-list');
-  expect(body).toContain('[[rocket-stages]]');
-  expect(body).not.toContain('\\[\\[');
-  expect(body).toContain(marker);
-});
-
 test('a write the server has already moved past is accepted, losing the other version', async ({
   page,
 }) => {

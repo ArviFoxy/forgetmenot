@@ -37,9 +37,7 @@ use crate::store::branch::{BranchName, BranchNameError};
 use crate::store::catalog::{Catalog, MemoryEntry, ScopeEntry};
 use crate::store::frontmatter::FrontmatterError;
 use crate::store::git::{self, CommitSummary, FileConflict, GitError, GitRepo};
-use crate::store::memory::{
-    MemoryDocument, MemoryFrontmatter, MemoryMetadata, MemorySource, rewrite_links,
-};
+use crate::store::memory::{MemoryDocument, MemoryFrontmatter, MemoryMetadata, MemorySource};
 use crate::store::scope::{Forget, ScopeDocument, Trigger, TriggerField};
 use crate::store::validate::{
     self, Candidate, CrossDocumentRules, ValidationError, ValidationWarning, WriteMode,
@@ -289,10 +287,6 @@ pub struct MemoryDoc {
     pub author: Option<String>,
     pub body: String,
     pub version: String,
-    /// The memories this one links to, resolved against the store.
-    pub links: Vec<MemoryId>,
-    /// The memories that link to this one.
-    pub backlinks: Vec<MemoryId>,
     /// The newest commit that changed this file.
     pub last_commit: Option<Commit>,
 }
@@ -805,7 +799,7 @@ pub async fn memory_get(
     let entry = catalog
         .memory(id)
         .ok_or_else(|| OperationError::missing_memory(id))?;
-    let document = memory_doc(state, &catalog, entry).await?;
+    let document = memory_doc(state, entry).await?;
 
     if let Some(key) = context {
         let now = state.clock.now();
@@ -893,7 +887,7 @@ pub async fn memory_put(
             // version: the caller's picture of the store is out of date, and the
             // answer is the document that is there.
             if let Some(entry) = existing {
-                return Err(memory_conflict(state, &catalog, entry).await);
+                return Err(memory_conflict(state, entry).await);
             }
             None
         }
@@ -906,7 +900,7 @@ pub async fn memory_put(
             };
             match Oid::from_str(base_version) {
                 Ok(version) if version == entry.version => Some(version),
-                Ok(_) => return Err(memory_conflict(state, &catalog, entry).await),
+                Ok(_) => return Err(memory_conflict(state, entry).await),
                 Err(_) => return Err(OperationError::invalid(&path, UNREADABLE_BASE_VERSION)),
             }
         }
@@ -952,10 +946,6 @@ pub async fn memory_put(
 
 /// Delete one memory: the file leaves the store in one commit, so it stops
 /// being delivered anywhere, and the history keeps every version it had.
-///
-/// A memory other memories link to may be deleted: the links that no longer
-/// resolve are what the review report lists, and refusing the deletion would
-/// only keep a memory nobody wants in force.
 pub async fn memory_delete(
     state: &AppState,
     id: &MemoryId,
@@ -969,7 +959,7 @@ pub async fn memory_delete(
     };
     let expected = match Oid::from_str(&request.base_version) {
         Ok(version) if version == entry.version => version,
-        Ok(_) => return Err(memory_conflict(state, &catalog, entry).await),
+        Ok(_) => return Err(memory_conflict(state, entry).await),
         Err(_) => return Err(OperationError::invalid(&path, UNREADABLE_BASE_VERSION)),
     };
 
@@ -1004,7 +994,7 @@ pub async fn memory_delete(
             // so the answer is the document as it is now.
             let catalog = target_catalog(state, branch).await?;
             match catalog.memory(id) {
-                Some(entry) => Err(memory_conflict(state, &catalog, entry).await),
+                Some(entry) => Err(memory_conflict(state, entry).await),
                 None => Err(OperationError::missing_memory(id)),
             }
         }
@@ -1030,8 +1020,7 @@ pub async fn memory_replace_text(
     let Some(entry) = catalog.memory(id) else {
         return Err(OperationError::missing_memory(id));
     };
-    let expected =
-        expected_memory_version(state, &catalog, entry, request.base_version.as_deref()).await?;
+    let expected = expected_memory_version(state, entry, request.base_version.as_deref()).await?;
 
     if request.old_string.is_empty() {
         return Err(OperationError::invalid(&path, EMPTY_SNIPPET));
@@ -1093,8 +1082,7 @@ pub async fn memory_set_fields(
     let Some(entry) = catalog.memory(id) else {
         return Err(OperationError::missing_memory(id));
     };
-    let expected =
-        expected_memory_version(state, &catalog, entry, request.base_version.as_deref()).await?;
+    let expected = expected_memory_version(state, entry, request.base_version.as_deref()).await?;
     if request.sets_nothing() {
         return Err(OperationError::invalid(&path, NO_FIELDS_TO_SET));
     }
@@ -1138,11 +1126,10 @@ pub async fn memory_set_fields(
     .await
 }
 
-/// Move one memory to another id, rewriting every link to it in the same commit.
+/// Move one memory to another id in one commit.
 ///
-/// One commit, because a store in which the file has moved and the links have
-/// not is a store the validator calls invalid: no revision of the store may show
-/// the rename half done.
+/// The old file leaves the store in the same commit the new one arrives in, so
+/// no revision holds both.
 pub async fn memory_rename(
     state: &AppState,
     from: &MemoryId,
@@ -1156,8 +1143,7 @@ pub async fn memory_rename(
     let Some(entry) = catalog.memory(from) else {
         return Err(OperationError::missing_memory(from));
     };
-    let expected =
-        expected_memory_version(state, &catalog, entry, request.base_version.as_deref()).await?;
+    let expected = expected_memory_version(state, entry, request.base_version.as_deref()).await?;
     if to == from {
         return Err(OperationError::invalid(&to_path, SAME_RENAME_TARGET));
     }
@@ -1185,53 +1171,17 @@ pub async fn memory_rename(
             message: WriteError::BadMessage.to_string(),
         });
     }
+    if !errors.is_empty() {
+        return Err(OperationError::Invalid { errors });
+    }
 
-    let mut files = vec![
+    let files = vec![
         (to_path.clone(), Some(moved.render()?.into_bytes())),
         // The old file leaves the store in the same commit the new one arrives
         // in, so no revision holds both.
         (from_path.clone(), None),
     ];
-    let mut expected_versions = vec![(to_path.clone(), None), (from_path.clone(), Some(expected))];
-    for linker in catalog.memories().filter(|other| &other.id != from) {
-        let targets: Vec<String> = linker
-            .links
-            .iter()
-            .filter(|target| {
-                validate::resolve_link(&catalog, &linker.id, target).as_ref() == Some(from)
-            })
-            .cloned()
-            .collect();
-        if targets.is_empty() {
-            continue;
-        }
-        // Rewriting the link would make a memory outside a silo link into it,
-        // which is the one thing a silo forbids, so the rename is refused
-        // instead of being made and reported invalid afterwards.
-        if let Some(silo) = to.session_silo()
-            && linker.id.session_silo() != Some(silo)
-        {
-            errors.push(ValidationMessage {
-                path: linker.path.clone(),
-                message: format!(
-                    "links to `{from}`, which the rename would move into session silo `{silo}`; \
-                     only memories in that silo may link to it"
-                ),
-            });
-            continue;
-        }
-        let replacement = link_text_for(&linker.id, to);
-        let mut document = linker.document.clone();
-        for target in &targets {
-            document.body = rewrite_links(&document.body, target, &replacement);
-        }
-        files.push((linker.path.clone(), Some(document.render()?.into_bytes())));
-        expected_versions.push((linker.path.clone(), Some(linker.version)));
-    }
-
-    if !errors.is_empty() {
-        return Err(OperationError::Invalid { errors });
-    }
+    let expected_versions = vec![(to_path.clone(), None), (from_path.clone(), Some(expected))];
 
     let outcome = commit_to(
         state,
@@ -1258,7 +1208,7 @@ pub async fn memory_rename(
             // document the caller asked about as the store has it now.
             let catalog = target_catalog(state, branch).await?;
             match catalog.memory(from) {
-                Some(entry) => Err(memory_conflict(state, &catalog, entry).await),
+                Some(entry) => Err(memory_conflict(state, entry).await),
                 None => Err(OperationError::invalid(
                     &path,
                     "a memory the rename touches changed while it was being made",
@@ -1269,22 +1219,11 @@ pub async fn memory_rename(
     }
 }
 
-/// The text a link from `linker` to `target` is written as: a bare name inside
-/// the silo they share, because that is how a session's notes link to each
-/// other, and the full id everywhere else.
-fn link_text_for(linker: &MemoryId, target: &MemoryId) -> String {
-    match target.session_silo() {
-        Some(silo) if linker.session_silo() == Some(silo) => target.name().to_string(),
-        _ => target.as_str().to_string(),
-    }
-}
-
 /// The version a memory write replaces: the one the caller read, or the one the
 /// store holds when the caller sent none, which is what the operations with an
 /// optional `base_version` do.
 async fn expected_memory_version(
     state: &AppState,
-    catalog: &Catalog,
     entry: &MemoryEntry,
     base_version: Option<&str>,
 ) -> Result<Oid, OperationError> {
@@ -1292,7 +1231,7 @@ async fn expected_memory_version(
         None => Ok(entry.version),
         Some(text) => match Oid::from_str(text) {
             Ok(version) if version == entry.version => Ok(version),
-            Ok(_) => Err(memory_conflict(state, catalog, entry).await),
+            Ok(_) => Err(memory_conflict(state, entry).await),
             Err(_) => Err(OperationError::invalid(
                 &entry.path,
                 UNREADABLE_BASE_VERSION,
@@ -1357,7 +1296,7 @@ async fn commit_memory(
             // so the answer is the document as it is now.
             let catalog = target_catalog(state, branch).await?;
             match catalog.memory(&id) {
-                Some(entry) => Err(memory_conflict(state, &catalog, entry).await),
+                Some(entry) => Err(memory_conflict(state, entry).await),
                 None => Err(OperationError::missing_memory(&id)),
             }
         }
@@ -1366,12 +1305,8 @@ async fn commit_memory(
 }
 
 /// The conflict answer for one memory: the document as the store has it.
-async fn memory_conflict(
-    state: &AppState,
-    catalog: &Catalog,
-    entry: &MemoryEntry,
-) -> OperationError {
-    match memory_doc(state, catalog, entry).await {
+async fn memory_conflict(state: &AppState, entry: &MemoryEntry) -> OperationError {
+    match memory_doc(state, entry).await {
         Ok(document) => OperationError::Conflict {
             what: format!("the memory `{}`", entry.id),
             current: CurrentDocument::Memory(Box::new(document)),
@@ -1396,11 +1331,7 @@ fn memory_summary(entry: &MemoryEntry) -> MemorySummary {
     }
 }
 
-async fn memory_doc(
-    state: &AppState,
-    catalog: &Catalog,
-    entry: &MemoryEntry,
-) -> Result<MemoryDoc, OperationError> {
+async fn memory_doc(state: &AppState, entry: &MemoryEntry) -> Result<MemoryDoc, OperationError> {
     let last_commit = newest_commit(state, &entry.path).await?;
     Ok(MemoryDoc {
         id: entry.id.clone(),
@@ -1416,39 +1347,8 @@ async fn memory_doc(
         author: entry.document.author().map(str::to_string),
         body: entry.document.body.clone(),
         version: entry.version.to_string(),
-        links: resolved_links(catalog, entry),
-        backlinks: backlinks(catalog, &entry.id),
         last_commit,
     })
-}
-
-/// The memories this one links to, in the order the body names them, each named
-/// once. A `[[target]]` that resolves to nothing is left out: the review page
-/// reports those, and a link to nothing is not a link.
-fn resolved_links(catalog: &Catalog, entry: &MemoryEntry) -> Vec<MemoryId> {
-    let mut links = Vec::new();
-    for target in &entry.links {
-        if let Some(resolved) = validate::resolve_link(catalog, &entry.id, target)
-            && !links.contains(&resolved)
-        {
-            links.push(resolved);
-        }
-    }
-    links
-}
-
-/// The memories whose body links to `id`, by id.
-fn backlinks(catalog: &Catalog, id: &MemoryId) -> Vec<MemoryId> {
-    catalog
-        .memories()
-        .filter(|entry| &entry.id != id)
-        .filter(|entry| {
-            entry.links.iter().any(|target| {
-                validate::resolve_link(catalog, &entry.id, target).as_ref() == Some(id)
-            })
-        })
-        .map(|entry| entry.id.clone())
-        .collect()
 }
 
 /// A memory file with nothing in it yet: the name the id requires, and the

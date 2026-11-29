@@ -95,7 +95,7 @@ pub struct MemoryPutParams {
     /// replace the ones the memory carries. Leave it out to keep them.
     #[serde(default)]
     pub metadata: Option<RequestedMetadata>,
-    /// The memory itself, as markdown. `[[name]]` links to another memory.
+    /// The memory itself, as markdown.
     pub body: String,
     /// The commit's title line: one line, at most 72 characters, saying what
     /// changed.

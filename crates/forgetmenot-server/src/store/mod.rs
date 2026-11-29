@@ -108,12 +108,6 @@ impl MemoryId {
             .and_then(|rest| rest.strip_prefix('/'))
     }
 
-    /// The id of a memory named `name` inside this memory's silo.
-    pub fn sibling_in_silo(&self, name: &str) -> Option<Self> {
-        let silo = self.session_silo()?;
-        Some(Self(format!("{silo}/{name}")))
-    }
-
     /// The id the message of `scope` is delivered under.
     ///
     /// The one place this id is built, so that the catalog, the renderer and the

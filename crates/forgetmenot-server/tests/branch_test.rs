@@ -63,8 +63,7 @@ fn bracket_order_body(first: &str, second: &str, third: &str) -> String {
     format!("# Bracket order\n\n{first}\n\n{second}\n\n{third}\n")
 }
 
-/// The example store, plus a memory with three paragraphs and a second memory
-/// that links to `rocket-stages`, so that a rename has two linkers to rewrite.
+/// The example store, plus a memory with three paragraphs.
 fn store_files() -> Vec<(String, Option<Vec<u8>>)> {
     let mut files = example_store_files();
     files.push(memory_file(
@@ -72,12 +71,6 @@ fn store_files() -> Vec<(String, Option<Vec<u8>>)> {
         false,
         "global",
         &bracket_order_body(FIRST_PARAGRAPH, SECOND_PARAGRAPH, THIRD_PARAGRAPH),
-    ));
-    files.push(memory_file(
-        "stage-report",
-        false,
-        "rocketry",
-        "# Stage reports\n\nA stage report files its numbers under [[rocket-stages]].\n",
     ));
     files
 }
@@ -908,25 +901,38 @@ fn a_branch_that_deletes_a_memory_another_landed_branch_modified_conflicts() {
     );
 }
 
-/// Detects a land that publishes a store the validator refuses: a rename made on
-/// a branch and a new link to the old name landed on `main` merge without a
-/// conflict, and the result is a link to nothing. Nothing may land.
+/// Detects a land that publishes a store the validator refuses: deleting an
+/// unused scope on a branch and adding a memory in that scope on `main` merge
+/// without a git conflict, and the merged tree leaves the new memory naming a
+/// scope that no longer exists. Nothing may land.
 #[test]
 fn landing_a_branch_whose_merged_tree_fails_validation_is_refused_and_nothing_lands() {
-    let server = TestServer::start(store_files(), |_| {});
+    let mut files = store_files();
+    files.push((
+        "scopes/staging.yaml".to_string(),
+        Some(b"id: staging\n".to_vec()),
+    ));
+    let server = TestServer::start(files, |_| {});
+    let (status, staging_doc) = server.api("GET", "/api/scopes/staging", None);
+    assert_eq!(status, 200, "staging scope must exist, got {staging_doc}");
+    let staging_version = staging_doc["version"]
+        .as_str()
+        .expect("a scope has a version")
+        .to_string();
+
     let branch = open_branch(&server, SESSION);
-    let (status, renamed) = server.api(
-        "POST",
-        &with_branch("/api/memories/rocket-stages/rename", Some(&branch)),
+    let (status, deleted) = server.api(
+        "DELETE",
+        &with_branch("/api/scopes/staging", Some(&branch)),
         Some(&json!({
-            "to": "rocket-stage-numbering",
+            "base_version": staging_version,
             "author": AUTHOR,
-            "commit_title": "rename the stage numbering memory",
+            "commit_title": "remove unused staging scope",
         })),
     );
     assert_eq!(
         status, 200,
-        "the rename on the branch must land, got {renamed}"
+        "deleting the unused scope on the branch must succeed, got {deleted}"
     );
 
     let (status, added) = server.api(
@@ -936,9 +942,9 @@ fn landing_a_branch_whose_merged_tree_fails_validation_is_refused_and_nothing_la
             "id": "stage-audit",
             "description": "The stage audit checks the numbering of every stage",
             "pinned": false,
-            "scope": "rocketry",
+            "scope": "staging",
             "source": "user",
-            "body": "# Stage audit\n\nThe audit reads [[rocket-stages]] first.\n",
+            "body": "# Stage audit\n\nAudit the staging checklist.\n",
             "author": AUTHOR,
             "commit_title": "record the stage audit",
         })),
@@ -946,7 +952,7 @@ fn landing_a_branch_whose_merged_tree_fails_validation_is_refused_and_nothing_la
     assert_eq!(status, 200, "the write on main must land, got {added}");
     let head_before = head(&server);
 
-    let (status, answer) = land(&server, &branch, "rename the stage numbering memory");
+    let (status, answer) = land(&server, &branch, "remove unused staging scope");
 
     assert_eq!(
         status, 422,
@@ -960,19 +966,19 @@ fn landing_a_branch_whose_merged_tree_fails_validation_is_refused_and_nothing_la
             error["path"] == json!("memories/stage-audit.md")
                 && error["message"]
                     .as_str()
-                    .is_some_and(|message| message.contains("rocket-stages"))
+                    .is_some_and(|message| message.contains("staging"))
         }),
-        "the refusal must name the file whose link would resolve to nothing, got {answer}"
+        "the refusal must name the file whose scope would no longer exist, got {answer}"
     );
     assert_eq!(
         head(&server),
         head_before,
         "nothing may land when the merged store is refused"
     );
+    let (status, still_there) = server.api("GET", "/api/scopes/staging", None);
     assert_eq!(
-        document(&server, "rocket-stages")["id"],
-        json!("rocket-stages"),
-        "the memory the branch renamed must still be on main"
+        status, 200,
+        "the scope the branch deleted must still be on main, got {still_there}"
     );
     assert!(
         open_branches(&server).contains(&branch),
@@ -1104,11 +1110,10 @@ fn replace_text_refuses_a_snippet_that_is_missing_or_ambiguous_and_changes_nothi
     );
 }
 
-/// Detects a rename that leaves a link behind: the file moves and every
-/// `[[link]]` to it is rewritten in the same commit, or the store the rename
-/// lands has links that resolve to nothing.
+/// Detects a rename that leaves the old file behind or forgets to update the
+/// frontmatter `name` to match the new id.
 #[test]
-fn renaming_a_memory_rewrites_every_linker_and_the_landed_tree_has_no_link_to_the_old_name() {
+fn renaming_a_memory_moves_the_file_and_updates_its_declared_name_in_one_commit() {
     let server = TestServer::start(store_files(), |_| {});
     let before = commits_from_head(&server);
     let branch = open_branch(&server, SESSION);
@@ -1130,7 +1135,7 @@ fn renaming_a_memory_rewrites_every_linker_and_the_landed_tree_has_no_link_to_th
     assert_eq!(
         after.len(),
         before.len() + 1,
-        "the rename and every rewrite must land as one commit"
+        "the rename must land as one commit"
     );
     let (status, gone) = server.api("GET", "/api/memories/rocket-stages", None);
     assert_eq!(status, 404, "the old id must name nothing, got {gone}");
@@ -1139,23 +1144,12 @@ fn renaming_a_memory_rewrites_every_linker_and_the_landed_tree_has_no_link_to_th
         json!("rocket-stage-numbering"),
         "the moved file must declare the name its new id requires"
     );
-    for linker in ["reading-list", "stage-report"] {
-        let text = body(&server, linker);
-        assert!(
-            text.contains("[[rocket-stage-numbering]]"),
-            "{linker} must link to the new name, got {text:?}"
-        );
-        assert!(
-            !text.contains("[[rocket-stages]]"),
-            "{linker} must not link to the old name, got {text:?}"
-        );
-    }
     let (status, review) = server.api("GET", "/api/review", None);
     assert_eq!(status, 200, "the review must be readable, got {review}");
     assert_eq!(
         review["errors"],
         json!([]),
-        "the landed store must have no unresolved links, got {review}"
+        "the landed store must pass validation, got {review}"
     );
 }
 
@@ -1646,9 +1640,8 @@ fn eight_concurrent_lands_of_branches_touching_distinct_files_all_succeed() {
 }
 
 /// Detects a rename that takes an id another memory has, or that moves a memory
-/// into a session's silo while something outside the session links to it: both
-/// would land a store the validator calls invalid, one by having two memories at
-/// one id and the other by letting a link reach into a silo.
+/// into a session's silo while its scope belongs outside that session: both
+/// would land a store the validator calls invalid.
 #[test]
 fn renaming_onto_an_id_that_exists_or_into_a_session_silo_is_refused() {
     let server = TestServer::start(store_files(), |_| {});
@@ -1679,13 +1672,18 @@ fn renaming_onto_an_id_that_exists_or_into_a_session_silo_is_refused() {
     );
     assert_eq!(
         silo_status, 422,
-        "a move into a silo something outside it links to must be refused, got {silo}"
+        "a move into a silo whose scope does not match must be refused, got {silo}"
     );
     assert!(
-        silo["errors"].as_array().is_some_and(|errors| errors
-            .iter()
-            .any(|error| { error["path"] == json!("memories/reading-list.md") })),
-        "the refusal must name the memory whose link would cross into the silo, got {silo}"
+        silo["errors"]
+            .as_array()
+            .is_some_and(|errors| errors.iter().any(|error| {
+                error["path"] == json!("memories/sessions/alpha/session-1/stages.md")
+                    && error["message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains("session:alpha/session-1"))
+            })),
+        "the refusal must report the session scope requirement, got {silo}"
     );
     assert_eq!(
         head(&server),
@@ -1727,6 +1725,26 @@ fn create_memory(
     )
 }
 
+/// Create one scope, on `branch` when given.
+fn create_scope(
+    server: &TestServer,
+    id: &str,
+    implies: &[&str],
+    branch: Option<&str>,
+) -> (u16, Value) {
+    server.api(
+        "POST",
+        &with_branch("/api/scopes", branch),
+        Some(&json!({
+            "id": id,
+            "implies": implies,
+            "triggers": [],
+            "author": AUTHOR,
+            "commit_title": format!("define {id}"),
+        })),
+    )
+}
+
 /// The problems a refusal lists, as pairs of file and message.
 fn problems(answer: &Value) -> Vec<(String, String)> {
     answer["errors"]
@@ -1743,30 +1761,22 @@ fn problems(answer: &Value) -> Vec<(String, String)> {
 }
 
 /// Detects a branch that checks each write against the branch as it stands so
-/// far: two memories that link to each other have no write order in which every
-/// intermediate revision resolves both links, so one of the two writes would be
-/// refused and a set of memories that cite each other could never be imported.
-/// Both orders are run, because a branch that only accepted the second-written
-/// half would pass a test that fixed the order.
+/// far: two scopes that imply each other have no write order in which every
+/// intermediate revision resolves both targets, so one of the two writes would
+/// be refused. Both orders are run, because a branch that only accepted one
+/// order would pass a test with a fixed order.
 #[test]
-fn two_memories_that_link_to_each_other_are_written_on_a_branch_in_either_order_and_land() {
-    let north = (
-        "north-shelf",
-        "# North shelf\n\nThe north shelf faces [[south-shelf]].\n",
-    );
-    let south = (
-        "south-shelf",
-        "# South shelf\n\nThe south shelf faces [[north-shelf]].\n",
-    );
+fn two_scopes_that_imply_each_other_are_written_on_a_branch_in_either_order_and_land() {
+    let north = ("north-shelf", ["south-shelf"]);
+    let south = ("south-shelf", ["north-shelf"]);
 
     for (first, second) in [(north, south), (south, north)] {
         let server = TestServer::start(store_files(), |_| {});
         let branch = open_branch(&server, SESSION);
 
-        let (first_status, first_answer) =
-            create_memory(&server, first.0, "global", first.1, Some(&branch));
+        let (first_status, first_answer) = create_scope(&server, first.0, &first.1, Some(&branch));
         let (second_status, second_answer) =
-            create_memory(&server, second.0, "global", second.1, Some(&branch));
+            create_scope(&server, second.0, &second.1, Some(&branch));
 
         assert_eq!(
             first_status, 200,
@@ -1779,53 +1789,43 @@ fn two_memories_that_link_to_each_other_are_written_on_a_branch_in_either_order_
             second.0
         );
 
-        land_ok(&server, &branch, "record the two shelves");
+        land_ok(&server, &branch, "define the two mutually implying scopes");
 
+        let (status, first_doc) = server.api("GET", &format!("/api/scopes/{}", first.0), None);
+        assert_eq!(status, 200, "first scope must reach main, got {first_doc}");
+        let (status, second_doc) = server.api("GET", &format!("/api/scopes/{}", second.0), None);
         assert_eq!(
-            body(&server, first.0),
-            first.1,
-            "the memory written first must reach main with its link"
-        );
-        assert_eq!(
-            body(&server, second.0),
-            second.1,
-            "the memory written second must reach main with its link"
+            status, 200,
+            "second scope must reach main, got {second_doc}"
         );
     }
 }
 
-/// Detects a branch that never checks the links it deferred: a link to a name
-/// nobody writes has to stop the land, or the deferral would let an invalid
-/// store onto main.
+/// Detects a branch that defers `implies` validation and then forgets to check
+/// it at landing.
 #[test]
-fn a_branch_link_to_a_name_nobody_writes_is_taken_but_stops_the_land() {
+fn a_branch_scope_implying_a_missing_scope_is_taken_but_stops_the_land() {
     let server = TestServer::start(store_files(), |_| {});
     let branch = open_branch(&server, SESSION);
     let head_before = head(&server);
 
-    let (status, written) = create_memory(
-        &server,
-        "north-shelf",
-        "global",
-        "# North shelf\n\nThe north shelf faces [[no-such-shelf]].\n",
-        Some(&branch),
-    );
+    let (status, written) = create_scope(&server, "north-shelf", &["no-such-shelf"], Some(&branch));
     assert_eq!(
         status, 200,
-        "a link a branch has not written yet must not stop the write, got {written}"
+        "an implies target a branch has not written yet must not stop the write, got {written}"
     );
 
-    let (land_status, refusal) = land(&server, &branch, "record the north shelf");
+    let (land_status, refusal) = land(&server, &branch, "define north-shelf");
 
     assert_eq!(
         land_status, 422,
-        "a merged store with a link to nothing must not land, got {refusal}"
+        "a merged store with an unknown implies target must not land, got {refusal}"
     );
     assert!(
         problems(&refusal).iter().any(|(path, message)| {
-            path == "memories/north-shelf.md" && message.contains("no-such-shelf")
+            path == "scopes/north-shelf.yaml" && message.contains("no-such-shelf")
         }),
-        "the refusal must name the file and the target it links to, got {refusal}"
+        "the refusal must name the file and the missing implies target, got {refusal}"
     );
     assert_eq!(
         head(&server),
@@ -1875,36 +1875,125 @@ fn a_branch_memory_in_a_scope_that_has_no_file_is_taken_but_stops_the_land() {
 }
 
 /// Detects the deferral reaching writes that are not on a branch: a commit on
-/// main is a revision every session reads, so a link to nothing has to be
+/// main is a revision every session reads, so an unknown scope has to be
 /// refused as it is written, not at some later land that will never come.
 #[test]
-fn the_same_dangling_link_written_straight_to_main_is_still_refused_at_write_time() {
+fn an_unknown_scope_written_straight_to_main_is_still_refused_at_write_time() {
     let server = TestServer::start(store_files(), |_| {});
     let head_before = head(&server);
 
     let (status, refusal) = create_memory(
         &server,
         "north-shelf",
-        "global",
-        "# North shelf\n\nThe north shelf faces [[no-such-shelf]].\n",
+        "no-such-scope",
+        "# North shelf\n\nThe north shelf is by the door.\n",
         None,
     );
 
     assert_eq!(
         status, 422,
-        "a write to main that links to nothing must be refused, got {refusal}"
+        "a write to main naming an unknown scope must be refused, got {refusal}"
     );
     assert!(
         problems(&refusal).iter().any(|(path, message)| {
             path == "memories/north-shelf.md"
-                && message.contains("no-such-shelf")
-                && message.contains("not a memory in this store")
+                && message.contains("no-such-scope")
+                && message.contains("not a scope in this store")
         }),
-        "the refusal must say which link of which file resolves to nothing, got {refusal}"
+        "the refusal must say which scope of which file is unknown, got {refusal}"
     );
     assert_eq!(
         head(&server),
         head_before,
         "a refused write must commit nothing"
+    );
+}
+
+/// Detects `branch_land` freezing all branches when `main` already carries a
+/// pre-existing validation error in an unrelated file.
+#[test]
+fn a_pre_existing_validation_error_on_main_does_not_block_an_unrelated_branch_from_landing() {
+    let server = TestServer::start(store_files(), |_| {});
+    // Commit an unrelated invalid memory directly onto `main` (e.g. edited by hand).
+    server.commit(
+        "commit a broken file directly to main",
+        vec![(
+            "memories/pre-broken.md".to_string(),
+            Some(
+                b"---\nname: pre-broken\ndescription: Already broken on main\nmetadata:\n  scope: ghost-scope\n---\n# Pre-broken\n\nBroken before the branch existed.\n"
+                    .to_vec(),
+            ),
+        )],
+    );
+
+    let branch = open_branch(&server, SESSION);
+    let (status, created) = create_memory(
+        &server,
+        "unrelated-note",
+        "global",
+        "# Unrelated note\n\nValid content written on a branch.\n",
+        Some(&branch),
+    );
+    assert_eq!(status, 200, "branch write must succeed, got {created}");
+
+    land_ok(&server, &branch, "land unrelated note despite broken main");
+
+    assert_eq!(
+        document(&server, "unrelated-note")["id"],
+        json!("unrelated-note"),
+        "the valid memory from the branch must have landed on main"
+    );
+}
+
+/// Detects differential landing validation missing a newly introduced error
+/// when `main` already has an unrelated error, or reporting the pre-existing
+/// error instead of only the newly introduced one.
+#[test]
+fn a_branch_introducing_a_new_error_is_still_refused_even_when_main_already_has_an_error() {
+    let server = TestServer::start(store_files(), |_| {});
+    server.commit(
+        "commit a broken file directly to main",
+        vec![(
+            "memories/pre-broken.md".to_string(),
+            Some(
+                b"---\nname: pre-broken\ndescription: Already broken on main\nmetadata:\n  scope: ghost-old\n---\n# Pre-broken\n\nBroken before the branch existed.\n"
+                    .to_vec(),
+            ),
+        )],
+    );
+    let head_before = head(&server);
+
+    let branch = open_branch(&server, SESSION);
+    let (status, created) = create_memory(
+        &server,
+        "new-broken",
+        "ghost-new",
+        "# New broken\n\nIntroduces a new error.\n",
+        Some(&branch),
+    );
+    assert_eq!(status, 200, "branch write must succeed, got {created}");
+
+    let (land_status, refusal) = land(&server, &branch, "attempt to land new error");
+    assert_eq!(
+        land_status, 422,
+        "a branch introducing a new validation error must be refused, got {refusal}"
+    );
+    let reported = problems(&refusal);
+    assert!(
+        reported.iter().any(
+            |(path, message)| path == "memories/new-broken.md" && message.contains("ghost-new")
+        ),
+        "the refusal must report the newly introduced error, got {refusal}"
+    );
+    assert!(
+        !reported
+            .iter()
+            .any(|(path, _)| path == "memories/pre-broken.md"),
+        "the refusal must not blame the branch for pre-existing errors on main, got {refusal}"
+    );
+    assert_eq!(
+        head(&server),
+        head_before,
+        "a refused land must leave main untouched"
     );
 }

@@ -34,8 +34,6 @@ const serverDoc: MemoryDoc = {
   author: 'wiki',
   body: '# Widget part numbers are immutable\n\nthe text that is on the server\n',
   version: 'b'.repeat(40),
-  links: [],
-  backlinks: [],
   last_commit: null,
 };
 

@@ -27,7 +27,7 @@ One server serves every machine on a network, and a subagent receives the same m
 
 ## Concepts
 
-**Memory.** A markdown note with a one-line description, stored as a file in a git repository. The agent sees a memory's description and reads the full text when it wants it. A memory can be *pinned*: its full text is then placed in the agent's context whenever its scope is active. The flag says how a memory is shown and nothing else about it. Memories can link to each other with `[[name]]`. A memory belongs to exactly one scope, the subject it is about; a memory two subjects need gets a scope of its own that both of them imply, so what it costs is counted once and in one place.
+**Memory.** A markdown note with a one-line description, stored as a file in a git repository. The agent sees a memory's description and reads the full text when it wants it. A memory can be *pinned*: its full text is then placed in the agent's context whenever its scope is active. The flag says how a memory is shown and nothing else about it. A memory belongs to exactly one scope, the subject it is about; a memory two subjects need gets a scope of its own that both of them imply, so what it costs is counted once and in one place.
 
 **Scope.** A label that groups memories: a project, a topic, a machine, a session. A memory belongs to one scope, and a session receives only the memories of the scopes that are active in it. Three scopes exist without being defined anywhere: `global` is active in every session, `machine:<name>` in every session on that machine, and `session:<machine>/<id>` in one session only, for its private notes. Every other scope is defined by a small file naming the scopes it implies and its triggers. A scope file may also carry a short `message`, which is delivered in full whenever the scope is active, the way a pinned memory of that scope is: a scope with one short note needs no memory file for it. Under `forget` a scope says when it turns itself off in a session: `tokens_since_trigger` is the number of context tokens since the scope was last activated, by a trigger match or by the agent, after which the scope is turned off there and the memories only it delivered are withdrawn. A scope with a file exists by its file, and `global` exists always. A `machine:` or `session:` scope exists once the server has seen that machine or that session, or a store file names it; naming a scope in a memory, in another scope's `implies` or in a session's active set does not by itself make that scope exist.
 
@@ -109,7 +109,6 @@ metadata:
   source: user
 ---
 Cut releases from `main` only, and only after `cargo test --workspace` is green.
-See [[rocketry-notes]].
 ```
 
 `pinned: true` marks a memory that is shown in full while its scope is active, and the key is left out otherwise. `scope` defaults to `global`; `source` records who wrote the memory, `user` or `assistant` by convention; any other value is kept. A file written when a memory could name several scopes carries a `scopes` list instead; it is read as the first entry of that list, reported by `forgetmenot check` when it names more than one, and written back as `scope` the next time anything writes the file. Any other key is preserved untouched, so an existing Claude Code memory directory becomes a valid store the moment it is a git repository.
@@ -163,7 +162,7 @@ Memory tools read and change the store; every change is one commit, titled by th
 | `memory_put` | Create a memory or replace one whole, including any extra metadata keys |
 | `memory_replace_text` | Replace one exact snippet in a body, leaving the rest as it is |
 | `memory_set_fields` | Change the description, the pinned flag, scope, source or extra metadata keys without touching the body |
-| `memory_rename` | Move a memory to a new id and update every `[[link]]` to it |
+| `memory_rename` | Move a memory to a new id |
 | `memory_delete` | Remove a memory; its history stays in git |
 
 A write through these tools records the writer's own session as having seen the new version, the same way `memory_get` does, so the change is delivered to every other session and subagent but not back to its writer; a write on a branch does this when the branch lands.

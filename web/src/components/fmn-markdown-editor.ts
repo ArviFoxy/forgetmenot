@@ -112,7 +112,7 @@ export class FmnMarkdownEditor extends PageElement {
     return this.edited;
   }
 
-  /** The markdown the editor holds, with `[[name]]` links left as they were typed. */
+  /** The markdown the editor holds. */
   markdown(): string {
     if (this.crepe === null) return this.value;
     return fromEditor(this.crepe.getMarkdown());

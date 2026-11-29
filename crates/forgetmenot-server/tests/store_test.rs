@@ -827,36 +827,6 @@ fn a_forget_count_of_zero_is_reported() {
     });
 }
 
-/// Detects a `[[link]]` resolving against the message of a scope: the message is
-/// delivered with its scope and has no page or file to open, so a memory naming
-/// one is a link that goes nowhere and must be reported as such.
-///
-/// Source: issue #7, where a message is derived from the scope file and no
-/// memory file can have its id.
-#[test]
-fn a_link_to_a_scope_message_is_reported_as_missing() {
-    let store = store_with(&[
-        (
-            "scopes/widgets.yaml",
-            b"id: widgets\nmessage: mind the gap\n",
-        ),
-        (
-            "memories/bench-power.md",
-            &global_memory("bench-power", "# One\n\nSee [[scopes/widgets]].\n"),
-        ),
-    ]);
-    assert_reports(
-        &validate(&store.catalog()),
-        "link to a scope message",
-        |error| {
-            matches!(
-                error,
-                ValidationError::MissingLinkTarget { target, .. } if target == "scopes/widgets"
-            )
-        },
-    );
-}
-
 /// Detects a validation rule that refuses `machine` on some trigger fields:
 /// `machine` is a plain conjunct, so a trigger on any field carrying one is a
 /// scope that turns on where the pattern matches on that machine. A rule that
@@ -1016,79 +986,100 @@ fn creating_a_memory_whose_id_already_exists_is_reported() {
     );
 }
 
-/// Detects a link to a memory that does not exist, which renders as a dead
-/// link in the frontend and tells the model to fetch something absent.
+/// Detects a `[[...]]` sequence in a memory body being treated as a special
+/// link target instead of plain markdown text.
 #[test]
-fn a_link_to_a_missing_memory_is_reported() {
+fn double_brackets_in_a_memory_body_are_plain_text() {
     let store = store_with(&[(
         "memories/reading-list.md",
-        &global_memory("reading-list", "# Reading\n\nSee [[no-such-memory]].\n"),
+        &global_memory(
+            "reading-list",
+            "# Reading\n\nSee [[no-such-memory]] and [[sessions/alpha/session-1/notes]].\n",
+        ),
     )]);
-    assert_reports(
-        &validate(&store.catalog()),
-        "missing link target",
-        |error| matches!(error, ValidationError::MissingLinkTarget { target, .. } if target == "no-such-memory"),
-    );
-}
-
-/// Detects a link from outside a session silo into it. A session's notes are
-/// delivered only to that session, so a link from a shared memory would be dead
-/// for every reader except one.
-#[test]
-fn a_link_from_outside_a_session_silo_into_it_is_reported() {
-    let store = store_with(&[
-        (
-            "memories/reading-list.md",
-            &global_memory(
-                "reading-list",
-                "# Reading\n\nSee [[sessions/alpha/session-1/notes]].\n",
-            ),
-        ),
-        (
-            "memories/sessions/alpha/session-1/notes.md",
-            &session_memory("notes", "alpha/session-1", "# Notes\n\nNotes.\n"),
-        ),
-    ]);
-    assert_reports(
-        &validate(&store.catalog()),
-        "link crossing a session silo",
-        |error| matches!(error, ValidationError::LinkCrossesSessionSilo { silo, .. } if silo == "sessions/alpha/session-1"),
-    );
-}
-
-/// Detects a link between two memories in the same silo being reported, which
-/// would make a session unable to reference its own notes.
-#[test]
-fn a_link_inside_one_session_silo_is_not_reported() {
-    let store = store_with(&[
-        (
-            "memories/sessions/alpha/session-1/notes.md",
-            &session_memory(
-                "notes",
-                "alpha/session-1",
-                "# Notes\n\nSee [[measurements]].\n",
-            ),
-        ),
-        (
-            "memories/sessions/alpha/session-1/measurements.md",
-            &session_memory(
-                "measurements",
-                "alpha/session-1",
-                "# Measurements\n\nMeasurements.\n",
-            ),
-        ),
-    ]);
     let report = validate(&store.catalog());
     assert!(
         report.is_clean(),
-        "a link inside one silo was reported: {:#?}",
+        "double brackets must be accepted as plain markdown text, got: {:#?}",
         report.errors()
     );
 }
 
-/// Detects a session memory filed under a scope other than its own session's,
-/// which would deliver a silo's notes to contexts that cannot resolve the links
-/// in them.
+/// Detects differential validation failing to subtract pre-existing errors or
+/// failing to report newly introduced errors (including duplicates of an
+/// existing error).
+#[test]
+fn introduced_errors_reports_only_errors_added_relative_to_base() {
+    use forgetmenot_server::store::validate::introduced_errors;
+
+    let base_store = store_with(&[
+        (
+            "memories/pre-broken.md",
+            &memory_with_metadata("pre-broken", &["scope: missing-old"], "# Old\n\nOld.\n"),
+        ),
+        (
+            "scopes/widgets.yaml",
+            b"id: widgets\ntriggers:\n  - pattern: '[unclosed'\n",
+        ),
+    ]);
+    let unchanged_plus_valid = store_with(&[
+        (
+            "memories/pre-broken.md",
+            &memory_with_metadata("pre-broken", &["scope: missing-old"], "# Old\n\nOld.\n"),
+        ),
+        (
+            "scopes/widgets.yaml",
+            b"id: widgets\ntriggers:\n  - pattern: '[unclosed'\n",
+        ),
+        (
+            "memories/healthy.md",
+            &global_memory("healthy", "# Healthy\n\nAll good.\n"),
+        ),
+    ]);
+    assert!(
+        introduced_errors(&base_store.catalog(), &unchanged_plus_valid.catalog()).is_empty(),
+        "adding a healthy file while base already has errors must introduce no errors"
+    );
+
+    let added_new_error = store_with(&[
+        (
+            "memories/pre-broken.md",
+            &memory_with_metadata("pre-broken", &["scope: missing-old"], "# Old\n\nOld.\n"),
+        ),
+        (
+            "scopes/widgets.yaml",
+            b"id: widgets\ntriggers:\n  - pattern: '[unclosed'\n  - pattern: '[unclosed'\n",
+        ),
+        (
+            "memories/new-broken.md",
+            &memory_with_metadata("new-broken", &["scope: missing-new"], "# New\n\nNew.\n"),
+        ),
+    ]);
+    let introduced = introduced_errors(&base_store.catalog(), &added_new_error.catalog());
+    assert_eq!(
+        introduced.len(),
+        2,
+        "must report the newly added unknown scope and the second identical invalid trigger, got {introduced:#?}"
+    );
+    assert!(
+        introduced.iter().any(|error| matches!(
+            error,
+            ValidationError::UnknownScope { memory, scope, .. }
+                if memory.as_str() == "new-broken" && scope.as_str() == "missing-new"
+        )),
+        "must include the newly introduced unknown scope, got {introduced:#?}"
+    );
+    assert!(
+        introduced.iter().any(|error| matches!(
+            error,
+            ValidationError::InvalidTriggerPattern { scope, pattern, .. }
+                if scope.as_str() == "widgets" && pattern == "[unclosed"
+        )),
+        "multiset difference must catch a second identical invalid trigger, got {introduced:#?}"
+    );
+}
+
+/// Detects a session memory filed under a scope other than its own session's.
 #[test]
 fn a_session_memory_in_another_sessions_scope_is_reported() {
     let store = store_with(&[(

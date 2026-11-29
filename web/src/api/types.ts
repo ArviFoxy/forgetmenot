@@ -76,8 +76,6 @@ export interface MemoryDoc {
   author: string | null;
   body: string;
   version: string;
-  links: string[];
-  backlinks: string[];
   last_commit: Commit | null;
 }
 

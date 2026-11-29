@@ -890,11 +890,11 @@ fn the_review_route_answers_the_stores_problems_and_its_global_pinned_memories()
     );
 
     server.commit(
-        "add a note that links to nothing",
+        "add a note in a scope that has no file",
         vec![(
             "memories/bench-checks.md".to_string(),
             Some(
-                b"---\nname: bench-checks\ndescription: The checks to run before powering the bench\nmetadata:\n  scope: global\n---\n# Bench checks\n\nSee [[meter-calibration]] for the meter.\n"
+                b"---\nname: bench-checks\ndescription: The checks to run before powering the bench\nmetadata:\n  scope: meter-calibration\n---\n# Bench checks\n\nRead the meter first.\n"
                     .to_vec(),
             ),
         )],
@@ -974,15 +974,16 @@ fn a_write_the_store_refuses_is_422_with_an_errors_entry_naming_the_file() {
         answer
     };
 
-    // A memory outside a session silo may not link into one, which is the rule
-    // the silo exists for.
-    let linking = refused(&write_of(
+    // A memory naming a scope that has no file is refused before committing.
+    let mut bad_scope_write = write_of(
         &current,
-        "# Where the workshop references live\n\nSee [[sessions/alpha/session-1/notes]].\n",
-        "link the session notes",
-    ));
+        "# Where the workshop references live\n\nThe bench notes live in the binder.\n",
+        "move into a missing scope",
+    );
+    bad_scope_write["scope"] = json!("no-such-scope");
+    let bad_scope = refused(&bad_scope_write);
     assert!(
-        linking["errors"]
+        bad_scope["errors"]
             .as_array()
             .expect("the refusal lists problems")
             .iter()
@@ -990,9 +991,9 @@ fn a_write_the_store_refuses_is_422_with_an_errors_entry_naming_the_file() {
                 error["path"] == json!("memories/reading-list.md")
                     && error["message"]
                         .as_str()
-                        .is_some_and(|message| message.contains("sessions/alpha/session-1/notes"))
+                        .is_some_and(|message| message.contains("no-such-scope"))
             }),
-        "the refusal must name the file and the target it may not link to, got {linking}"
+        "the refusal must name the file and the unknown scope, got {bad_scope}"
     );
 
     // A commit message the history cannot show as one line: the store refuses

@@ -18,7 +18,6 @@
 //! names and written back as `scope`, so a file in the list form reshapes itself
 //! the first time anything writes it.
 
-use std::ops::Range;
 use std::sync::LazyLock;
 
 use chrono::{DateTime, Utc};
@@ -379,11 +378,6 @@ impl MemoryDocument {
     pub fn author(&self) -> Option<&str> {
         self.frontmatter.metadata.author.as_deref()
     }
-
-    /// The `[[target]]` links in the body, in the order they appear.
-    pub fn links(&self) -> Vec<String> {
-        extract_links(&self.body)
-    }
 }
 
 /// The text of the body's first level-1 ATX heading.
@@ -429,67 +423,6 @@ fn level_one_heading(line: &str) -> Option<&str> {
     Some(rest.trim().trim_end_matches('#').trim())
 }
 
-/// The `[[target]]` links in a markdown body, in document order.
-///
-/// Fenced code blocks and inline code spans are skipped: documentation that
-/// shows the link syntax must not create links, and a memory about markdown
-/// would otherwise link to whatever its examples name.
-pub fn extract_links(body: &str) -> Vec<String> {
-    let mut links = Vec::new();
-    visit_links(body, |_, target| links.push(target.to_string()));
-    links
-}
-
-/// The body with every link to `from` rewritten to name `to`.
-///
-/// Only real links are rewritten: the same text inside a code span or a fenced
-/// block is not a link and is left exactly as it was, which is the rule
-/// [`extract_links`] reads by.
-pub fn rewrite_links(body: &str, from: &str, to: &str) -> String {
-    let mut rewritten = String::with_capacity(body.len());
-    let mut copied = 0;
-    visit_links(body, |range, target| {
-        if target == from {
-            rewritten.push_str(&body[copied..range.start]);
-            rewritten.push_str("[[");
-            rewritten.push_str(to);
-            rewritten.push_str("]]");
-            copied = range.end;
-        }
-    });
-    rewritten.push_str(&body[copied..]);
-    rewritten
-}
-
-/// Call `visit` for every `[[target]]` link of `body`, with the byte range of
-/// the whole link and the target it names.
-///
-/// The one scan both reading and rewriting links use, so a link the store
-/// resolves and a link a rename rewrites are always the same set.
-fn visit_links(body: &str, mut visit: impl FnMut(Range<usize>, &str)) {
-    let mut open_fence: Option<(u8, usize)> = None;
-    let mut offset = 0;
-    // Split so that each piece keeps its newline, because the ranges are
-    // offsets into the body and a line's length has to include what follows it.
-    for chunk in body.split_inclusive('\n') {
-        let line = chunk.strip_suffix('\n').unwrap_or(chunk);
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let trimmed = line.trim_start();
-        match open_fence {
-            Some((fence_character, fence_length)) => {
-                if closes_fence(trimmed, fence_character, fence_length) {
-                    open_fence = None;
-                }
-            }
-            None => match opening_fence(trimmed) {
-                Some(fence) => open_fence = Some(fence),
-                None => visit_links_in_line(line, offset, &mut visit),
-            },
-        }
-        offset += chunk.len();
-    }
-}
-
 /// The character and length of the fence this line opens, if it opens one.
 fn opening_fence(trimmed: &str) -> Option<(u8, usize)> {
     let fence_character = *trimmed.as_bytes().first()?;
@@ -517,60 +450,6 @@ fn closes_fence(trimmed: &str, fence_character: u8, fence_length: usize) -> bool
         }
         None => false,
     }
-}
-
-/// Visit the links of one line, skipping inline code spans. `base` is the
-/// line's offset in the body, so the ranges name the body.
-fn visit_links_in_line(line: &str, base: usize, visit: &mut impl FnMut(Range<usize>, &str)) {
-    let bytes = line.as_bytes();
-    let mut position = 0;
-    while position < bytes.len() {
-        if bytes[position] == b'`' {
-            let run_start = position;
-            while position < bytes.len() && bytes[position] == b'`' {
-                position += 1;
-            }
-            // An unmatched run of backticks is literal text, so scanning simply
-            // continues after it rather than skipping the rest of the line.
-            if let Some(after_closing) = find_backtick_run(bytes, position, position - run_start) {
-                position = after_closing;
-            }
-            continue;
-        }
-        if bytes[position] == b'[' && bytes.get(position + 1) == Some(&b'[') {
-            let content_start = position + 2;
-            if let Some(relative_end) = line[content_start..].find("]]") {
-                let end = content_start + relative_end + 2;
-                let target = line[content_start..content_start + relative_end].trim();
-                if !target.is_empty() && !target.contains('[') {
-                    visit(base + position..base + end, target);
-                }
-                position = end;
-                continue;
-            }
-        }
-        position += 1;
-    }
-}
-
-/// The offset just past the next run of exactly `length` backticks at or after
-/// `from`, or `None` if the line holds no such run.
-fn find_backtick_run(bytes: &[u8], from: usize, length: usize) -> Option<usize> {
-    let mut position = from;
-    while position < bytes.len() {
-        if bytes[position] != b'`' {
-            position += 1;
-            continue;
-        }
-        let run_start = position;
-        while position < bytes.len() && bytes[position] == b'`' {
-            position += 1;
-        }
-        if position - run_start == length {
-            return Some(position);
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -1010,56 +889,6 @@ mod tests {
             document.description(),
             "",
             "an absent description is not empty"
-        );
-    }
-
-    /// Detects a link scan that ignores fences, which would turn the example
-    /// links in a memory about this syntax into real links and then into
-    /// missing-target validation errors.
-    #[test]
-    fn links_inside_a_fenced_code_block_are_not_extracted() {
-        let body = "before [[real]]\n\n```markdown\n[[fenced]]\n```\n\nafter [[second]]\n";
-        assert_eq!(
-            extract_links(body),
-            vec!["real".to_string(), "second".to_string()]
-        );
-    }
-
-    /// Detects a link scan that ignores inline code spans.
-    #[test]
-    fn links_inside_an_inline_code_span_are_not_extracted() {
-        let body = "write `[[spanned]]` to link, as in [[real]].\n";
-        assert_eq!(extract_links(body), vec!["real".to_string()]);
-    }
-
-    /// Detects a scan that stops at the first link or reorders them, since the
-    /// validation report names targets in document order.
-    #[test]
-    fn every_prose_link_is_extracted_in_order() {
-        let body = "see [[one]] and [[two]], then [[three]]\n";
-        assert_eq!(
-            extract_links(body),
-            vec!["one".to_string(), "two".to_string(), "three".to_string()]
-        );
-    }
-
-    /// Detects an unmatched backtick swallowing the rest of the line, which
-    /// would hide links after a stray backtick.
-    #[test]
-    fn an_unmatched_backtick_does_not_hide_later_links() {
-        assert_eq!(
-            extract_links("a ` stray tick and [[real]]\n"),
-            vec!["real".to_string()]
-        );
-    }
-
-    /// Detects an opening `[[` with no closing `]]` consuming the line, or
-    /// producing an empty target that can never resolve.
-    #[test]
-    fn an_unclosed_or_empty_link_yields_no_target() {
-        assert_eq!(
-            extract_links("a [[unclosed and [[]] here\n"),
-            Vec::<String>::new()
         );
     }
 }
