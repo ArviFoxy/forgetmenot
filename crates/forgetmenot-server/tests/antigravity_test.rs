@@ -30,10 +30,6 @@ const WIDGET_NAMING_BODY: &str = "Downstream drawings cite part numbers by value
 /// `rocketry` scope that is not pinned, so it is delivered as this line.
 const ROCKET_STAGES_DESCRIPTION: &str = "Stage one lights on the pad";
 
-/// The reason a stopped tool call is given, fixed so that the model can tell an
-/// automatic keyword match apart from a human refusing the call.
-const DENY_REASON: &str = "This tool call was not executed. Its input matched a memory trigger and a pinned memory is new or changed for this context. This is an automatic keyword match, not a review, approval or denial of the call. The memory arrives in a system message before your next step. Read it, then issue the call again if it is still what you intend.";
-
 /// The context size reported with an event, which no test here depends on.
 const SOME_TOKENS: Option<u64> = Some(10_000);
 
@@ -158,9 +154,24 @@ fn a_call_held_for_a_pinned_memory_is_refused_and_the_memory_comes_with_the_next
 
     let held = send(&server, None, &call);
     assert_eq!(
-        held,
-        json!({ "decision": "deny", "reason": DENY_REASON }),
-        "a new pinned memory must stop the call, with the fixed reason and no text"
+        held["decision"],
+        json!("deny"),
+        "a new pinned memory must stop the call, got {held}"
+    );
+    let reason = held["reason"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a denied call must carry a reason, got {held}"));
+    assert!(
+        reason.contains("widgets") && reason.contains("widget-naming"),
+        "the Antigravity deny reason must name the triggering scope and pinned memory, got {reason:?}"
+    );
+    assert!(
+        reason.contains("system message"),
+        "the Antigravity deny reason must tell the model the memories arrive in the next system message, got {reason:?}"
+    );
+    assert!(
+        !reason.contains(WIDGET_NAMING_BODY),
+        "Antigravity PreToolUse must defer delivery rather than embedding the body in reason, got {reason:?}"
     );
 
     let next_call = send(&server, None, &model_call(prompt, 1));

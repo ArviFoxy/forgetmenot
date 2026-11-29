@@ -19,11 +19,6 @@ use common::{
     permission_decision, post_hook,
 };
 
-/// The reason a stopped tool call is given. Source: the plan's hook contract,
-/// where this text is fixed so that the model can tell an automatic keyword
-/// match apart from a human refusing the call.
-const DENY_REASON: &str = "This tool call was not executed. Its input matched a memory trigger and a pinned memory is new or changed for this context. This is an automatic keyword match, not a review, approval or denial of the call. Read the memory in the additional context. Issue the call again if it is still what you intend.";
-
 /// A line in the body of the example store's `widget-naming` and nowhere else,
 /// so that "the memory is in the answer" can be told from anything else the
 /// store delivers.
@@ -104,12 +99,12 @@ fn a_session_start_is_answered_with_the_context_shape_the_session_key_and_nothin
     }
 }
 
-/// Detects a stopped call answered in a shape Claude Code does not act on: the
-/// decision and its reason live beside the text under `hookSpecificOutput`, in
-/// exactly these camelCase keys, and a key Claude Code does not know is dropped
-/// without a word, so the call would run with the model never told why it was
-/// meant to stop. The reason is the fixed text, because the model has to tell
-/// an automatic keyword match apart from a human refusing the call.
+/// Detects a stopped call answered in a shape Claude Code does not act on: on
+/// `PreToolUse` deny, Claude Code ignores `additionalContext` and surfaces
+/// `permissionDecisionReason` directly to the model. The deny response must
+/// therefore omit `additionalContext` and put both the hold explanation
+/// (naming the triggering scope and pinned memory) and the rendered memory
+/// text into `permissionDecisionReason`.
 #[test]
 fn a_held_tool_call_is_answered_with_the_deny_shape_its_fixed_reason_and_the_memory() {
     let server = TestServer::start(example_store_files(), |_| {});
@@ -127,16 +122,74 @@ fn a_held_tool_call_is_answered_with_the_deny_shape_its_fixed_reason_and_the_mem
         json!("deny"),
         "a new pinned memory must stop the call, got {answer}"
     );
-    assert_eq!(
-        payload(&answer)["permissionDecisionReason"],
-        json!(DENY_REASON),
-        "the reason must be the fixed text, got {answer}"
+    assert!(
+        payload(&answer).get("additionalContext").is_none(),
+        "additionalContext must be omitted on deny because Claude Code ignores it, got {answer}"
+    );
+    let reason = payload(&answer)["permissionDecisionReason"]
+        .as_str()
+        .unwrap_or_else(|| panic!("deny must carry permissionDecisionReason, got {answer}"));
+    let first_line = reason.lines().next().unwrap_or_default();
+    assert!(
+        first_line.contains("widgets") && first_line.contains("widget-naming"),
+        "the deny header must name the triggering scope and pinned memory id, got {first_line:?}"
     );
     assert!(
-        payload(&answer)["additionalContext"]
-            .as_str()
-            .is_some_and(|text| text.contains(WIDGET_NAMING_BODY)),
-        "the stopped call must carry the memory to read, got {answer}"
+        reason.contains(WIDGET_NAMING_BODY),
+        "the deny reason must embed the rendered memory body directly, got {reason:?}"
+    );
+}
+
+/// Detects a deny response wrongly applying `additionalContext`'s 10,000-char
+/// file notice threshold instead of `permissionDecisionReason`'s 50,000-char
+/// cap (Claude Code 2.1.332 local command hook limit).
+#[test]
+fn a_deny_response_uses_the_50k_reason_cap_for_the_file_notice() {
+    let mut files_15k = example_store_files();
+    let long_body_15k = format!(
+        "---\nname: big-widget-rule\ndescription: A 15k pinned rule\nmetadata:\n  pinned: true\n  scope: widgets\n---\n# Big rule\n\n{}\n",
+        "widget tolerance check line.\n".repeat(600)
+    );
+    files_15k.push((
+        "memories/big-widget-rule.md".to_string(),
+        Some(long_body_15k.into_bytes()),
+    ));
+    let server_15k = TestServer::start(files_15k, |_| {});
+    let (_, answer_15k) = server_15k.hook("alpha", SOME_TOKENS, &hook_fixture("pre_tool_use_bash"));
+    let reason_15k = payload(&answer_15k)["permissionDecisionReason"]
+        .as_str()
+        .expect("15k deny carries permissionDecisionReason");
+    assert!(
+        reason_15k.encode_utf16().count() > 10_000 && reason_15k.encode_utf16().count() < 50_000,
+        "fixture must sit between 10k and 50k chars"
+    );
+    assert!(
+        !reason_15k.contains("[forgetmenot] READ THE FILE FIRST."),
+        "a 15k deny reason fits inline under Claude Code's 50k cap and must not emit the 10k notice"
+    );
+
+    let mut files_55k = example_store_files();
+    let long_body_55k = format!(
+        "---\nname: huge-widget-rule\ndescription: A 55k pinned rule\nmetadata:\n  pinned: true\n  scope: widgets\n---\n# Huge rule\n\n{}\n",
+        "widget tolerance check line.\n".repeat(2200)
+    );
+    files_55k.push((
+        "memories/huge-widget-rule.md".to_string(),
+        Some(long_body_55k.into_bytes()),
+    ));
+    let server_55k = TestServer::start(files_55k, |_| {});
+    let (_, answer_55k) = server_55k.hook("alpha", SOME_TOKENS, &hook_fixture("pre_tool_use_bash"));
+    let reason_55k = payload(&answer_55k)["permissionDecisionReason"]
+        .as_str()
+        .expect("55k deny carries permissionDecisionReason");
+    let first_line = reason_55k.lines().next().unwrap_or_default();
+    assert!(
+        first_line.contains("widgets") && first_line.contains("huge-widget-rule"),
+        "the concise scope/id header must appear at the very top before any truncation"
+    );
+    assert!(
+        reason_55k.contains("[forgetmenot] READ THE FILE FIRST."),
+        "a >50k deny reason must include the file-read notice"
     );
 }
 

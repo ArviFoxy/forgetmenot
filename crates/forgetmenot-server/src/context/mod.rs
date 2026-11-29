@@ -383,11 +383,23 @@ impl Needs {
     /// Whether a pinned memory is new or changed here, which is the condition
     /// that interrupts a tool call.
     pub fn has_pinned_arrival(&self, catalog: &Catalog) -> bool {
-        self.new
+        !self.pinned_arrivals(catalog).is_empty()
+    }
+
+    /// The pinned memories that are new or changed here, each paired with its
+    /// scope, ordered deterministically by scope then memory id.
+    pub fn pinned_arrivals(&self, catalog: &Catalog) -> Vec<(ScopeId, MemoryId)> {
+        let mut arrivals: Vec<(ScopeId, MemoryId)> = self
+            .new
             .iter()
             .chain(self.changed.iter())
             .filter_map(|id| catalog.memory(id))
-            .any(|memory| memory.pinned())
+            .filter(|memory| memory.pinned())
+            .map(|memory| (memory.scope().clone(), memory.id.clone()))
+            .collect();
+        arrivals.sort();
+        arrivals.dedup();
+        arrivals
     }
 }
 

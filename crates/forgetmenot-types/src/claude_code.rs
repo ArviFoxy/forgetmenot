@@ -239,17 +239,17 @@ impl ClaudeCodeResponse {
         }
     }
 
-    /// A response that stops a `PreToolUse` call, tells the model why, and
-    /// injects `context` so the model can act on it before retrying.
-    pub fn deny(
-        event_name: impl Into<String>,
-        reason: impl Into<String>,
-        context: impl Into<String>,
-    ) -> Self {
+    /// A response that stops a `PreToolUse` call and shows `reason` to the
+    /// model.
+    ///
+    /// `additionalContext` is omitted because Claude Code ignores it when
+    /// `permissionDecision` is `"deny"` and surfaces `permissionDecisionReason`
+    /// as the tool error text instead.
+    pub fn deny(event_name: impl Into<String>, reason: impl Into<String>) -> Self {
         ClaudeCodeResponse {
             hook_specific_output: Some(ClaudeCodeSpecificOutput {
                 hook_event_name: event_name.into(),
-                additional_context: Some(context.into()),
+                additional_context: None,
                 permission_decision: Some("deny".to_string()),
                 permission_decision_reason: Some(reason.into()),
             }),
@@ -345,7 +345,7 @@ mod tests {
     // Expectation source: the response shape in the plan's hook contract.
     #[test]
     fn deny_response_serialises_the_camel_case_keys_claude_code_reads() {
-        let response = ClaudeCodeResponse::deny("PreToolUse", "the reason", "the memory body");
+        let response = ClaudeCodeResponse::deny("PreToolUse", "the reason\n\nthe memory body");
 
         let encoded = serde_json::to_value(&response).expect("a response must serialise");
 
@@ -354,12 +354,11 @@ mod tests {
             json!({
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
-                    "additionalContext": "the memory body",
                     "permissionDecision": "deny",
-                    "permissionDecisionReason": "the reason"
+                    "permissionDecisionReason": "the reason\n\nthe memory body"
                 }
             }),
-            "deny must serialise to exactly the keys Claude Code reads"
+            "deny must serialise to the keys Claude Code reads without additionalContext"
         );
     }
 

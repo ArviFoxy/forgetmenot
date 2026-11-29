@@ -36,11 +36,14 @@ impl<'w> Answer<'w> {
         Self { world, sent, json }
     }
 
-    /// The text Claude Code is asked to inject, if any.
+    /// The text Claude Code puts in front of the model: `additionalContext` on
+    /// allow/context answers, or `permissionDecisionReason` on a `PreToolUse`
+    /// deny (where Claude Code ignores `additionalContext`).
     pub fn text(&self) -> Option<&str> {
-        self.json
-            .get("hookSpecificOutput")?
-            .get("additionalContext")?
+        let output = self.json.get("hookSpecificOutput")?;
+        output
+            .get("additionalContext")
+            .or_else(|| output.get("permissionDecisionReason"))?
             .as_str()
     }
 

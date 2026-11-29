@@ -42,7 +42,7 @@ use crate::store::scope::TriggerField;
 use crate::store::settings::Settings;
 use crate::store::{MemoryId, ScopeId};
 use crate::triggers::{TriggerEvidence, TriggerHit};
-use plan::{Answer, EventPlan};
+use plan::{Answer, EventPlan, HoldTrigger};
 
 /// Answer one hook event.
 pub async fn handle(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
@@ -139,9 +139,20 @@ pub async fn handle(State(state): State<Arc<AppState>>, body: Bytes) -> Response
         })
         .await;
 
-    let deny = plan.may_deny
-        && settings.interrupts(plan.tool_name.as_deref())
-        && outcome.needs.has_pinned_arrival(&catalog);
+    let holding = !outcome.hold_triggers.is_empty();
+    let answer_file_threshold = match (
+        plan.harness,
+        plan.capability.delivers_inline_in_reason(holding),
+    ) {
+        // Local Claude Code command hooks cap `permissionDecisionReason` at
+        // 50,000 UTF-16 code units before middle-truncating to a file; respect
+        // `answer_file_threshold: None` as disabling the file notice entirely.
+        (Harness::ClaudeCode, true) => settings
+            .answer_file_threshold
+            .map(|_| claude_code::DENY_REASON_FILE_THRESHOLD),
+        (Harness::ClaudeCode, false) => settings.answer_file_threshold,
+        (Harness::Antigravity, _) => None,
+    };
     let delivery = Delivery {
         key: &plan.key,
         catalog: &catalog,
@@ -149,39 +160,48 @@ pub async fn handle(State(state): State<Arc<AppState>>, body: Bytes) -> Response
         activated: &outcome.activated,
         announce_empty_scopes: settings.announce_empty_scopes,
         session_start: plan.session_start,
-        // The limit past which an answer is saved to a file is Claude Code's,
-        // and so is the notice that tells the model to read that file.
-        answer_file_threshold: match plan.harness {
-            Harness::ClaudeCode => settings.answer_file_threshold,
-            Harness::Antigravity => None,
-        },
+        answer_file_threshold,
     };
     // A scope named because it delivered nothing is text and nothing else, so it
     // is a reason to answer at all but not a delivery: nothing is recorded
-    // against the context and no call is held for it. An event whose answer
-    // carries no text is not answered with any, whatever is due: the context
-    // still holds it as owed, and the next event that can deliver sends it.
+    // against the context and no call is held for it. An event whose resolved
+    // channel carries no text is not answered with any, whatever is due: the
+    // context still holds it as owed, and the next event that can deliver sends
+    // it.
     let answered =
-        plan.delivers && (!outcome.needs.is_empty() || !delivery.announced_scopes().is_empty());
+        outcome.delivers && (!outcome.needs.is_empty() || !delivery.announced_scopes().is_empty());
     // Rendered once: the text the model is sent and the accounting the
     // statistics record are the same pass, so what a scope is charged is the
     // text that was actually sent.
     let rendered = answered.then(|| render::render(&delivery));
-    let answer = Answer {
-        text: rendered.as_ref().map(|rendered| rendered.text.clone()),
-        hold: deny,
+    let answer = if holding {
+        Answer::Hold {
+            triggers: outcome.hold_triggers,
+            rendered,
+        }
+    } else if let Some(rendered) = rendered {
+        Answer::Deliver(rendered)
+    } else {
+        Answer::None
     };
+
+    let answer_chars = answer.rendered().map(Rendered::chars).unwrap_or_default();
+    let deliveries = match outcome.delivers {
+        true => deliveries_of(&outcome.needs, &catalog, answer.rendered()),
+        false => Vec::new(),
+    };
+    let decision = match &answer {
+        Answer::Hold { .. } => Decision::Deny,
+        Answer::Deliver(_) => Decision::Context,
+        Answer::None => Decision::None,
+    };
+
     let response = match plan.harness {
         Harness::ClaudeCode => serde_json::to_value(claude_code::response(&plan, answer)),
         Harness::Antigravity => serde_json::to_value(antigravity::reply(&plan, answer)),
     }
     .expect("an answer of strings always serialises");
 
-    let decision = match (deny, answered) {
-        (true, _) => Decision::Deny,
-        (false, true) => Decision::Context,
-        (false, false) => Decision::None,
-    };
     state
         .stats
         .record_hook_event(HookEventRecord {
@@ -191,17 +211,12 @@ pub async fn handle(State(state): State<Arc<AppState>>, body: Bytes) -> Response
             agent: plan.key.agent.clone(),
             event: plan.event_name.to_string(),
             context_tokens: tokens_now,
-            answer_chars: rendered.as_ref().map(Rendered::chars).unwrap_or_default(),
+            answer_chars,
             latency_us: started.elapsed().as_micros() as u64,
             decision,
             triggers: outcome.fires,
             forgotten: outcome.forgotten,
-            // What is owed at an event that cannot deliver was not delivered,
-            // so it is not counted here; the event that sends it counts it.
-            deliveries: match plan.delivers {
-                true => deliveries_of(&outcome.needs, &catalog, rendered.as_ref()),
-                false => Vec::new(),
-            },
+            deliveries,
             activations: outcome.activations,
         })
         .await;
@@ -313,6 +328,12 @@ struct Outcome {
     forgotten: Vec<ForgottenScope>,
     /// What the activation log records of this event; empty when it is off.
     activations: Activations,
+    /// Eligible pinned memories that caused this event to hold a tool call.
+    /// Empty when the event does not hold.
+    hold_triggers: Vec<HoldTrigger>,
+    /// Whether this event's resolved response channel delivers rendered
+    /// memories (and therefore recorded delivery against the context).
+    delivers: bool,
 }
 
 /// What this event's client read from the session's transcript about what the
@@ -468,10 +489,22 @@ fn apply(
     };
 
     // What the context is owed is worked out at every event, because a call
-    // may be held for it; it is recorded as delivered only where the answer
-    // carries it.
+    // may be held for it. Whether the call is held is decided BEFORE recording
+    // delivery, so `record_delivery` runs if and only if the resolved response
+    // channel actually delivers rendered text in this answer.
     let needs = compute_needs(catalog, context, tokens_now, previous);
-    if plan.delivers {
+    let hold_triggers =
+        if plan.capability.may_hold() && catalog.settings().interrupts(plan.tool_name.as_deref()) {
+            needs
+                .pinned_arrivals(catalog)
+                .into_iter()
+                .map(|(scope, memory)| HoldTrigger { scope, memory })
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let delivers = plan.capability.delivers_when(!hold_triggers.is_empty());
+    if delivers {
         record_delivery(context, &needs, catalog, tokens_now);
     }
     context.last_seen = now;
@@ -482,6 +515,8 @@ fn apply(
         fires,
         forgotten,
         activations,
+        hold_triggers,
+        delivers,
     }
 }
 

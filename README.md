@@ -55,7 +55,7 @@ The two differ in what their events say and in where text can reach the model:
 | The directory changes | `CwdChanged` | no event; every event names the conversation's workspace directories, and each is matched |
 | A subagent starts | `SubagentStart`, a context of its own | no event; a conversation is one context |
 | Text reaches the model | in the answer to every event | in the answer to `SessionStart` and `PreInvocation`, as a system message |
-| A call held for a pinned memory | is denied, with the memory in the same answer | is denied with a reason, and the memory arrives at the model call that follows |
+| A call held for a pinned memory | is denied, with the hold notice and rendered memories in `permissionDecisionReason` | is denied with a reason naming the scopes and memories, and the memories arrive at the model call that follows |
 | The client cannot reach the server | prints nothing and exits 1, which Claude Code treats as a hook that said nothing | prints the answer that lets the event run its course, because Antigravity requires a decision for every tool call |
 
 What an Antigravity tool call or the end of a turn makes due is therefore not sent at that event. It stays owed, and the next model call carries it, which follows a tool call at once.

@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use common::{
     TestServer, additional_context, api_request, example_store_files, hook_fixture,
-    permission_decision,
+    permission_decision, permission_decision_reason,
 };
 
 /// The author name a write carries.
@@ -251,9 +251,12 @@ fn head(server: &TestServer) -> String {
         .to_string()
 }
 
-/// The text the answer injects, or the empty string when it injects nothing.
+/// The text the answer delivers to the model, or the empty string when it
+/// delivers nothing.
 fn context_of(answer: &Value) -> &str {
-    additional_context(answer).unwrap_or_default()
+    additional_context(answer)
+        .or_else(|| permission_decision_reason(answer))
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------

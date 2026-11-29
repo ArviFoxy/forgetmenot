@@ -8,15 +8,37 @@
 use forgetmenot_types::claude_code::{ClaudeCodeCommon, ClaudeCodeEvent, ClaudeCodeResponse};
 use forgetmenot_types::hook::Harness;
 
-use super::plan::{Answer, EventPlan, carries_own_answer, listed_exempt, push_text, string_leaves};
+use super::plan::{
+    Answer, EventCapability, EventPlan, GateDelivery, HoldDelivery, HoldTrigger,
+    carries_own_answer, format_hold_summary, listed_exempt, push_text, string_leaves,
+};
 use crate::context::{ContextKey, MAIN_AGENT};
 use crate::mcp::FORGETMENOT_TOOL_NAMES;
+use crate::render::Rendered;
 use crate::store::scope::TriggerField;
 use crate::store::settings::Settings;
 
-/// Why a tool call was stopped. Fixed text: the model has to be able to tell
-/// this apart from a human refusing the call.
-pub const DENY_REASON: &str = "This tool call was not executed. Its input matched a memory trigger and a pinned memory is new or changed for this context. This is an automatic keyword match, not a review, approval or denial of the call. Read the memory in the additional context. Issue the call again if it is still what you intend.";
+/// Characters (UTF-16 code units) of a `PreToolUse` `permissionDecisionReason`
+/// above which local Claude Code command hooks middle-truncate the reason and
+/// write the full text to a file (observed in Claude Code 2.1.332, `mw = 5e4`).
+pub const DENY_REASON_FILE_THRESHOLD: u64 = 50_000;
+
+/// Format the `permissionDecisionReason` shown to Claude Code when a tool call
+/// is held: a concise header naming the triggering scopes and pinned memories
+/// so the model can distinguish this from a human refusal (and so the ids
+/// survive any truncation), followed directly by the rendered memories.
+pub fn format_deny_reason(triggers: &[HoldTrigger], rendered: Option<&Rendered>) -> String {
+    let summary = format_hold_summary(triggers);
+    let header = format!(
+        "This tool call was not executed because pinned memories are due for this context: \
+         {summary}. This is an automatic memory delivery, not a review, approval, or denial of \
+         the call. Read the memories below, then reissue the call if it is still what you intend."
+    );
+    match rendered {
+        Some(rendered) if !rendered.text.is_empty() => format!("{header}\n\n{}", rendered.text),
+        _ => header,
+    }
+}
 
 /// What to do about `event`, or `None` for an event name this server does not
 /// know, which is answered with an empty object.
@@ -43,8 +65,7 @@ pub fn plan(
         event_name,
         texts: Vec::new(),
         // Claude Code takes context in the answer to every event planned here.
-        delivers: true,
-        may_deny: false,
+        capability: EventCapability::Deliver,
         tool_name: None,
         session_start: false,
         cwd: common.cwd.clone(),
@@ -78,7 +99,10 @@ pub fn plan(
             tool_input,
             ..
         } => {
-            plan.may_deny = true;
+            plan.capability = EventCapability::Gate {
+                on_allow: GateDelivery::InlineContext,
+                on_hold: HoldDelivery::InlineInReason,
+            };
             plan.matches_directories = true;
             plan.tool_name = Some(tool_name.clone());
             if !triggers_exempt(settings, tool_name) {
@@ -225,13 +249,21 @@ pub fn is_agent_frames(prompt: &str) -> bool {
     true
 }
 
-/// The response Claude Code is sent for the event of `plan`: the answer's text
-/// as additional context, and the call stopped when the answer holds it.
+/// The response Claude Code is sent for the event of `plan`.
+///
+/// On an allowed delivery, text goes into `additionalContext`. On a hold,
+/// Claude Code ignores `additionalContext`, so the hold header and the rendered
+/// memories both go into `permissionDecisionReason`.
 pub fn response(plan: &EventPlan, answer: Answer) -> ClaudeCodeResponse {
-    match answer.text {
-        Some(text) if answer.hold => ClaudeCodeResponse::deny(plan.event_name, DENY_REASON, text),
-        Some(text) => ClaudeCodeResponse::with_context(plan.event_name, text),
-        None => ClaudeCodeResponse::empty(),
+    match answer {
+        Answer::None => ClaudeCodeResponse::empty(),
+        Answer::Deliver(rendered) => {
+            ClaudeCodeResponse::with_context(plan.event_name, rendered.text)
+        }
+        Answer::Hold { triggers, rendered } => ClaudeCodeResponse::deny(
+            plan.event_name,
+            format_deny_reason(&triggers, rendered.as_ref()),
+        ),
     }
 }
 
@@ -519,7 +551,14 @@ mod tests {
             "alpha",
         )
         .expect("PreToolUse is known");
-        assert!(call.may_deny, "a call about to run can still be stopped");
+        assert_eq!(
+            call.capability,
+            EventCapability::Gate {
+                on_allow: GateDelivery::InlineContext,
+                on_hold: HoldDelivery::InlineInReason,
+            },
+            "a call about to run can still be stopped and delivers inline in either branch"
+        );
         assert_eq!(
             call.tool_name.as_deref(),
             Some("Bash"),
@@ -545,7 +584,7 @@ mod tests {
         ] {
             let plan = plan_of(&event(payload), "alpha").expect("the event is known");
             assert!(
-                !plan.may_deny && plan.tool_name.is_none(),
+                !plan.capability.may_hold() && plan.tool_name.is_none(),
                 "a {} has no call to stop, got {plan:?}",
                 plan.event_name
             );
@@ -553,7 +592,7 @@ mod tests {
 
         let finished = plan_of(&tool_result("Bash", "ok"), "alpha").expect("PostToolUse is known");
         assert!(
-            !finished.may_deny,
+            !finished.capability.may_hold(),
             "a call that has already run cannot be stopped, got {finished:?}"
         );
     }

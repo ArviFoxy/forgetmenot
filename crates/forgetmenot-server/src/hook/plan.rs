@@ -5,12 +5,88 @@
 //! and [`super::antigravity`]. Everything between the two, the state machine of
 //! [`super::handle`], knows the plan and the answer and no harness.
 
+use std::collections::BTreeMap;
+
 use forgetmenot_types::hook::Harness;
 
 use crate::context::ContextKey;
-use crate::render::ANSWER_MARKER;
+use crate::render::{ANSWER_MARKER, Rendered};
 use crate::store::scope::TriggerField;
 use crate::store::settings::Settings;
+use crate::store::{MemoryId, ScopeId};
+
+/// What a hook event's response channel can carry in its harness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventCapability {
+    /// Updates state and triggers only; the answer carries no text and cannot
+    /// hold a tool call.
+    ObserveOnly,
+    /// Can deliver rendered memories in its answer, and cannot hold a tool
+    /// call.
+    Deliver,
+    /// Gates a tool call and may hold (deny) it when eligible pinned memories
+    /// arrive. `on_allow` describes how memories are handled when the call
+    /// proceeds; `on_hold` describes how they are handled when the call is
+    /// held.
+    Gate {
+        on_allow: GateDelivery,
+        on_hold: HoldDelivery,
+    },
+}
+
+impl EventCapability {
+    /// Whether this event may hold (deny) a tool call.
+    pub fn may_hold(self) -> bool {
+        matches!(self, EventCapability::Gate { .. })
+    }
+
+    /// Whether this event's answer actually delivers rendered memories given
+    /// whether the call is being held.
+    pub fn delivers_when(self, holding: bool) -> bool {
+        match self {
+            EventCapability::ObserveOnly => false,
+            EventCapability::Deliver => true,
+            EventCapability::Gate { on_allow, on_hold } => match holding {
+                true => on_hold == HoldDelivery::InlineInReason,
+                false => on_allow == GateDelivery::InlineContext,
+            },
+        }
+    }
+
+    /// Whether this response delivers rendered memories inline inside a deny
+    /// reason rather than a separate context field.
+    pub fn delivers_inline_in_reason(self, holding: bool) -> bool {
+        holding
+            && matches!(
+                self,
+                EventCapability::Gate {
+                    on_hold: HoldDelivery::InlineInReason,
+                    ..
+                }
+            )
+    }
+}
+
+/// How an allowed gated event delivers owed memories.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateDelivery {
+    /// Deliver rendered memories inline in the allow response.
+    InlineContext,
+    /// Cannot attach text on allow; leave memories owed for the next
+    /// delivering event.
+    Defer,
+}
+
+/// How a held (denied) gated event handles owed memories.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoldDelivery {
+    /// Embed rendered memories directly in the deny reason so the model sees
+    /// them in the single deny channel the harness surfaces.
+    InlineInReason,
+    /// Leave memories owed for the immediately following delivering event and
+    /// emit a concise hold notice naming the scopes and pinned memories.
+    DeferWithNotice,
+}
 
 /// One event, reduced to what the state machine needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,15 +100,9 @@ pub struct EventPlan {
     pub event_name: &'static str,
     /// The texts to match triggers against, in the order they are matched.
     pub texts: Vec<(TriggerField, String)>,
-    /// Whether the answer to this event can put text in front of the model.
-    /// Where it cannot, the event still turns scopes on, and what the context
-    /// is owed is worked out, so that a call can be held for it, but nothing is
-    /// recorded as delivered: the next event that can deliver carries it.
-    pub delivers: bool,
-    /// Whether a pinned arrival may stop the call, which only `PreToolUse`
-    /// can do. Whether it does is the store's to say: see
-    /// [`Settings::interrupts`].
-    pub may_deny: bool,
+    /// What this event's response channel can carry: observe only, deliver
+    /// context, or gate a tool call with explicit allow/hold delivery rules.
+    pub capability: EventCapability,
     /// The tool about to run, for `PreToolUse` alone, which is what the store's
     /// exemptions are matched against.
     pub tool_name: Option<String>,
@@ -79,15 +149,71 @@ pub struct EventPlan {
     pub tokens_are_the_parents: bool,
 }
 
+/// One pinned memory that triggered a tool-call hold, paired with its scope.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HoldTrigger {
+    pub scope: ScopeId,
+    pub memory: MemoryId,
+}
+
 /// What the server decided to say to one event, before a harness's module
 /// writes it in that harness's own form.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Answer {
-    /// The text to put in front of the model, or `None` when nothing is due or
-    /// the event cannot carry any.
-    pub text: Option<String>,
-    /// Whether the tool call the event reports is stopped.
-    pub hold: bool,
+#[derive(Clone, Debug)]
+pub enum Answer {
+    /// Nothing to deliver and no tool call held.
+    None,
+    /// Deliver rendered memories without holding a tool call.
+    Deliver(Rendered),
+    /// Hold (deny) the tool call because eligible pinned memories arrived.
+    /// `rendered` is `Some` when this harness embeds delivered text in the
+    /// deny channel (`HoldDelivery::InlineInReason`), and `None` when delivery
+    /// is deferred (`HoldDelivery::DeferWithNotice`).
+    Hold {
+        triggers: Vec<HoldTrigger>,
+        rendered: Option<Rendered>,
+    },
+}
+
+impl Answer {
+    /// The rendered memory payload delivered in this answer, if any.
+    pub fn rendered(&self) -> Option<&Rendered> {
+        match self {
+            Answer::None => None,
+            Answer::Deliver(rendered) => Some(rendered),
+            Answer::Hold { rendered, .. } => rendered.as_ref(),
+        }
+    }
+}
+
+/// Format the triggering scopes and pinned memory ids for a hold notice,
+/// grouped by scope in deterministic order.
+///
+/// Example: `"scope widgets (widget-naming)"` or
+/// `"scopes rocketry (rocket-stages), widgets (widget-naming)"`.
+pub fn format_hold_summary(triggers: &[HoldTrigger]) -> String {
+    let mut by_scope: BTreeMap<&ScopeId, Vec<&MemoryId>> = BTreeMap::new();
+    for trigger in triggers {
+        let list = by_scope.entry(&trigger.scope).or_default();
+        if !list.contains(&&trigger.memory) {
+            list.push(&trigger.memory);
+        }
+    }
+    if by_scope.is_empty() {
+        return "pinned memories".to_string();
+    }
+    let label = if by_scope.len() == 1 {
+        "scope"
+    } else {
+        "scopes"
+    };
+    let parts: Vec<String> = by_scope
+        .into_iter()
+        .map(|(scope, memories)| {
+            let ids: Vec<&str> = memories.into_iter().map(MemoryId::as_str).collect();
+            format!("{scope} ({})", ids.join(", "))
+        })
+        .collect();
+    format!("{label} {}", parts.join(", "))
 }
 
 /// Whether `text` is this server's own answer handed back through a tool.

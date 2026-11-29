@@ -22,16 +22,29 @@
 use forgetmenot_types::antigravity::{AntigravityEvent, AntigravityReply, AntigravityToolCall};
 use forgetmenot_types::hook::Harness;
 
-use super::plan::{Answer, EventPlan, listed_exempt, push_text, string_leaves};
+use super::plan::{
+    Answer, EventCapability, EventPlan, GateDelivery, HoldDelivery, HoldTrigger,
+    format_hold_summary, listed_exempt, push_text, string_leaves,
+};
 use crate::context::ContextKey;
 use crate::mcp::FORGETMENOT_TOOL_NAMES;
 use crate::store::scope::TriggerField;
 use crate::store::settings::Settings;
 
-/// Why a tool call was stopped. Fixed text: the model has to be able to tell
-/// this apart from a human refusing the call. It differs from Claude Code's in
-/// where it points: here the memory is not in this answer.
-pub const DENY_REASON: &str = "This tool call was not executed. Its input matched a memory trigger and a pinned memory is new or changed for this context. This is an automatic keyword match, not a review, approval or denial of the call. The memory arrives in a system message before your next step. Read it, then issue the call again if it is still what you intend.";
+/// Format the refusal reason shown to Antigravity when a tool call is held.
+///
+/// Antigravity reads no memory text from a `PreToolUse` reply, so the reason
+/// names the triggering scopes and pinned memories and points the model to the
+/// system message arriving at the next `PreInvocation`.
+pub fn format_deny_reason(triggers: &[HoldTrigger]) -> String {
+    let summary = format_hold_summary(triggers);
+    format!(
+        "This tool call was not executed because pinned memories are due for this context: \
+         {summary}. This is an automatic memory delivery, not a review, approval, or denial of \
+         the call. The memories arrive in a system message before your next step. Read them, \
+         then reissue the call if it is still what you intend."
+    )
+}
 
 /// The name every call of an MCP server's tool arrives under. The server and
 /// the tool are in the call's arguments.
@@ -68,8 +81,7 @@ pub fn plan(
         harness: Harness::Antigravity,
         event_name: event.event_name(),
         texts: Vec::new(),
-        delivers: false,
-        may_deny: false,
+        capability: EventCapability::ObserveOnly,
         tool_name: None,
         session_start: false,
         cwd: (!directories.is_empty()).then(|| directories.join("\n")),
@@ -84,7 +96,7 @@ pub fn plan(
     match event {
         AntigravityEvent::SessionStart { .. } => {
             plan.session_start = true;
-            plan.delivers = true;
+            plan.capability = EventCapability::Deliver;
             plan.matches_directories = true;
             push_directories(&mut plan, directories);
             // The prompt that opened the conversation is matched at the
@@ -100,7 +112,7 @@ pub fn plan(
         AntigravityEvent::PreInvocation {
             invocation_number, ..
         } => {
-            plan.delivers = true;
+            plan.capability = EventCapability::Deliver;
             // A turn's later model calls repeat the prompt that began it, and
             // matching it again would restart every count a trigger starts.
             if *invocation_number == Some(0) {
@@ -109,7 +121,10 @@ pub fn plan(
             }
         }
         AntigravityEvent::PreToolUse { tool_call, .. } => {
-            plan.may_deny = true;
+            plan.capability = EventCapability::Gate {
+                on_allow: GateDelivery::Defer,
+                on_hold: HoldDelivery::DeferWithNotice,
+            };
             plan.matches_directories = true;
             plan.tool_name = Some(tool_call.name.clone());
             if !triggers_exempt(settings, tool_call) {
@@ -207,15 +222,13 @@ pub fn typed(input: &str) -> &str {
 ///
 /// It starts from the reply that lets the event run its course, because
 /// `PreToolUse` requires a decision whatever the answer. A held call is refused
-/// with the fixed reason; text goes in as a system message, which only the
-/// events that deliver are ever given.
+/// with a notice naming the triggering scopes and pinned memories; text goes in
+/// as a system message, which only the events that deliver are ever given.
 pub fn reply(plan: &EventPlan, answer: Answer) -> AntigravityReply {
-    if answer.hold {
-        return AntigravityReply::deny(DENY_REASON);
-    }
-    match answer.text {
-        Some(text) => AntigravityReply::system_message(text),
-        None => AntigravityReply::neutral(plan.event_name),
+    match answer {
+        Answer::Hold { triggers, .. } => AntigravityReply::deny(format_deny_reason(&triggers)),
+        Answer::Deliver(rendered) => AntigravityReply::system_message(rendered.text),
+        Answer::None => AntigravityReply::neutral(plan.event_name),
     }
 }
 
@@ -286,8 +299,9 @@ mod tests {
             texts_on(&first, TriggerField::UserMessage),
             vec!["tighten the tolerances"]
         );
-        assert!(
-            first.delivers,
+        assert_eq!(
+            first.capability,
+            EventCapability::Deliver,
             "a model call is where text can be delivered"
         );
 
@@ -298,8 +312,9 @@ mod tests {
         ))
         .expect("PreInvocation is planned");
         assert!(later.texts.is_empty(), "got {:?}", later.texts);
-        assert!(
-            later.delivers,
+        assert_eq!(
+            later.capability,
+            EventCapability::Deliver,
             "what a tool call made due is delivered here"
         );
     }
@@ -349,7 +364,11 @@ mod tests {
         let start =
             plan_of(&event("SessionStart", "tighten the tolerances", json!({}))).expect("planned");
 
-        assert!(start.session_start && start.delivers && start.matches_directories);
+        assert!(
+            start.session_start
+                && start.capability == EventCapability::Deliver
+                && start.matches_directories
+        );
         assert_eq!(start.key, ContextKey::main("alpha", CONVERSATION));
         assert_eq!(
             texts_on(&start, TriggerField::ShellDirectory),
@@ -378,7 +397,13 @@ mod tests {
         ))
         .expect("PreToolUse is planned");
 
-        assert!(call.may_deny && !call.delivers);
+        assert_eq!(
+            call.capability,
+            EventCapability::Gate {
+                on_allow: GateDelivery::Defer,
+                on_hold: HoldDelivery::DeferWithNotice,
+            }
+        );
         assert_eq!(call.tool_name.as_deref(), Some("run_command"));
         assert_eq!(texts_on(&call, TriggerField::ToolName), vec!["run_command"]);
         assert_eq!(
@@ -466,7 +491,7 @@ mod tests {
             texts_on(&with_message, TriggerField::AssistantMessage),
             vec!["The widgets are tighter now."]
         );
-        assert!(!with_message.delivers && !with_message.may_deny);
+        assert_eq!(with_message.capability, EventCapability::ObserveOnly);
 
         let without = plan_of(&stop).expect("Stop is planned");
         assert!(without.texts.is_empty());
@@ -490,27 +515,26 @@ mod tests {
     /// not read for the event.
     #[test]
     fn each_event_is_answered_in_the_keys_antigravity_reads_for_it() {
+        use crate::render::Rendered;
+        use crate::store::{MemoryId, ScopeId};
+
         let call = plan_of(&tool_call("run_command", json!({ "CommandLine": "ls" })))
             .expect("PreToolUse is planned");
+        assert_eq!(reply(&call, Answer::None), AntigravityReply::allow());
+
+        let triggers = vec![HoldTrigger {
+            scope: ScopeId::new("widgets"),
+            memory: MemoryId::new("widget-naming"),
+        }];
         assert_eq!(
             reply(
                 &call,
-                Answer {
-                    text: None,
-                    hold: false
+                Answer::Hold {
+                    triggers: triggers.clone(),
+                    rendered: None,
                 }
             ),
-            AntigravityReply::allow()
-        );
-        assert_eq!(
-            reply(
-                &call,
-                Answer {
-                    text: None,
-                    hold: true
-                }
-            ),
-            AntigravityReply::deny(DENY_REASON)
+            AntigravityReply::deny(format_deny_reason(&triggers))
         );
 
         let model_call = plan_of(&event(
@@ -522,34 +546,20 @@ mod tests {
         assert_eq!(
             reply(
                 &model_call,
-                Answer {
-                    text: Some("the memory".to_string()),
-                    hold: false
-                }
+                Answer::Deliver(Rendered {
+                    text: "the memory".to_string(),
+                    sections: Vec::new(),
+                    overhead_chars: 10,
+                })
             ),
             AntigravityReply::system_message("the memory")
         );
         assert_eq!(
-            reply(
-                &model_call,
-                Answer {
-                    text: None,
-                    hold: false
-                }
-            ),
+            reply(&model_call, Answer::None),
             AntigravityReply::nothing()
         );
 
         let stop = plan_of(&event("Stop", "tighten the tolerances", json!({}))).expect("planned");
-        assert_eq!(
-            reply(
-                &stop,
-                Answer {
-                    text: None,
-                    hold: false
-                }
-            ),
-            AntigravityReply::let_stop()
-        );
+        assert_eq!(reply(&stop, Answer::None), AntigravityReply::let_stop());
     }
 }

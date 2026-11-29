@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 
 use common::{
     TestServer, additional_context, example_store_files, example_store_without_settings,
-    hook_fixture,
+    hook_fixture, permission_decision_reason,
 };
 
 /// The context size reported with the hook events used here, which are not about
@@ -56,9 +56,12 @@ const SESSION_NOTES_DESCRIPTION: &str =
 const ROCKET_STAGES_DESCRIPTION: &str =
     "Stage one lights on the pad and later stages count upwards in firing order";
 
-/// The text a hook answer injects, or the empty string when it injects nothing.
+/// The text a hook answer delivers to the model, or the empty string when it
+/// delivers nothing.
 fn context_of(answer: &Value) -> &str {
-    additional_context(answer).unwrap_or_default()
+    additional_context(answer)
+        .or_else(|| permission_decision_reason(answer))
+        .unwrap_or_default()
 }
 
 /// One hook payload with some fields replaced, so that a fixture can be sent for

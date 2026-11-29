@@ -19,8 +19,8 @@ use std::path::Path;
 
 use common::{
     ClientRun, TestServer, additional_context, example_store_files, hook_fixture_agent_id,
-    hook_fixture_names, hook_fixture_payload, run_hook_client, write_subagent_meta,
-    write_transcript,
+    hook_fixture_names, hook_fixture_payload, permission_decision_reason, run_hook_client,
+    write_subagent_meta, write_transcript,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -181,6 +181,7 @@ fn the_context_size_read_from_the_transcript_reaches_the_stale_rule() {
         .unwrap_or_else(|problem| panic!("{problem}, stdout was {:?}", first.stdout_text()));
     assert!(
         additional_context(&first_answer)
+            .or_else(|| permission_decision_reason(&first_answer))
             .unwrap_or_default()
             .contains(BENCH_POWER_BODY),
         "the first call must be given the pinned memory, got {first_answer}"
