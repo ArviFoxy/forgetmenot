@@ -54,8 +54,8 @@ const LONG_MEMORIES: [&str; 8] = [
     "bench-log",
     "meter-care",
     "rail-checks",
-    "solder-rules",
-    "crimp-rules",
+    "solder-notes",
+    "crimp-notes",
     "labelling",
     "fixture-care",
     "spares-order",
@@ -71,10 +71,10 @@ const LONG_ANSWER_CHARACTERS: usize = 34_000;
 /// the memory, so that a line of one body cannot be mistaken for a line of
 /// another and a truncated answer cannot pass by accident.
 fn long_body(name: &str) -> String {
-    let mut text = format!("# The {name} rules\n\n");
+    let mut text = format!("# The {name} notes\n\n");
     for index in 0..BODY_LINES {
         text.push_str(&format!(
-            "{name} rule {index}: the bench log records the measurement, \
+            "{name} note {index}: the bench log records the measurement, \
              the instrument it was taken with and the settling time.\n"
         ));
     }
@@ -89,7 +89,7 @@ fn long_store() -> StoreBuilder {
         store = store.memory(name, |memory| {
             memory
                 .pinned()
-                .description("Bench rules recorded for the workshop")
+                .description("Bench notes recorded for the workshop")
                 .body(&long_body(name));
         });
     }

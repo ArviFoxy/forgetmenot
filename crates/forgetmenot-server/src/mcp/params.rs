@@ -17,25 +17,6 @@ use crate::stats::activations::Order;
 use crate::store::memory::MemorySource;
 use crate::store::scope::{Forget, Trigger, TriggerField};
 
-/// The `kind` field a client of an earlier version sends in place of `pinned`.
-///
-/// Accepted for one release so that a session started before the change, which
-/// still holds the earlier tool schema, keeps working. It is in no schema, and
-/// `pinned` wins wherever a call carries both.
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LegacyKind {
-    Critical,
-    Knowledge,
-}
-
-impl LegacyKind {
-    /// What the earlier field says about `pinned`.
-    pub fn pinned(self) -> bool {
-        matches!(self, LegacyKind::Critical)
-    }
-}
-
 /// Who a memory came from.
 ///
 /// Free text rather than a choice of two: the conventional values are `user`,
@@ -65,9 +46,6 @@ pub struct MemoryIndexParams {
     /// when this is absent.
     #[serde(default)]
     pub pinned: Option<bool>,
-    #[serde(default)]
-    #[schemars(skip)]
-    pub kind: Option<LegacyKind>,
 }
 
 /// Which memory to read, and for whom.
@@ -106,9 +84,6 @@ pub struct MemoryPutParams {
     /// is read with memory_get.
     #[serde(default)]
     pub pinned: Option<bool>,
-    #[serde(default)]
-    #[schemars(skip)]
-    pub kind: Option<LegacyKind>,
     /// The one scope id this memory is delivered in. A memory under
     /// `sessions/<machine>/<session-id>/` takes its own session scope.
     pub scope: String,
@@ -215,9 +190,6 @@ pub struct MemorySetFieldsParams {
     /// is active; false unpins it, so that its description is shown.
     #[serde(default)]
     pub pinned: Option<bool>,
-    #[serde(default)]
-    #[schemars(skip)]
-    pub kind: Option<LegacyKind>,
     /// The one scope id this memory is delivered in, replacing the one it has.
     #[serde(default)]
     pub scope: Option<String>,

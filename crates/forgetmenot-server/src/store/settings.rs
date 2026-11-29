@@ -88,18 +88,6 @@ pub enum SettingKey {
     CharactersPerToken,
 }
 
-/// The names two keys had in earlier versions of this server, each with the key
-/// it is now. Read for one release, in a file and in a write alike, so that a
-/// store and a client from before the rename keep working; the migration at
-/// start-up ([`crate::store::migrate`]) rewrites a file that carries one.
-pub const LEGACY_NAMES: [(&str, SettingKey); 2] = [
-    (
-        "interrupt_on_critical",
-        SettingKey::PinnedInterruptExecution,
-    ),
-    ("deliver_knowledge_index", SettingKey::DeliverDescriptions),
-];
-
 /// Every key the settings file may carry, in the order the schema lists them.
 pub const KEYS: [SettingKey; 10] = [
     SettingKey::ReminderTokens,
@@ -132,20 +120,8 @@ impl SettingKey {
     }
 
     /// The key of this name, or `None` when the schema defines no such key.
-    ///
-    /// A name of [`LEGACY_NAMES`] is read as the key it was renamed to.
     pub fn parse(name: &str) -> Option<Self> {
-        KEYS.into_iter()
-            .find(|key| key.as_str() == name)
-            .or_else(|| Self::renamed_from(name))
-    }
-
-    /// The key an earlier name of it now goes by, `None` for any other name.
-    pub fn renamed_from(name: &str) -> Option<Self> {
-        LEGACY_NAMES
-            .into_iter()
-            .find(|(legacy, _)| *legacy == name)
-            .map(|(_, key)| key)
+        KEYS.into_iter().find(|key| key.as_str() == name)
     }
 
     pub fn value_type(self) -> SettingType {
@@ -591,24 +567,6 @@ mod tests {
             Settings::default().reminder_tokens,
             None,
             "reminders are off unless the store asks for them"
-        );
-    }
-
-    /// Detects a store from before two keys were renamed losing those settings:
-    /// a value under an earlier name must be in force under the new one, and
-    /// must not be reported as an unknown key.
-    #[test]
-    fn a_key_under_its_earlier_name_sets_the_key_it_was_renamed_to() {
-        let (file, problems) =
-            parse(b"interrupt_on_critical: false\ndeliver_knowledge_index: false\n")
-                .expect("the file parses");
-        assert_eq!(problems, Vec::new(), "an earlier name is not a mistake");
-        assert!(!file.settings.pinned_interrupt_execution);
-        assert!(!file.settings.deliver_descriptions);
-        assert_eq!(
-            SettingKey::parse("interrupt_on_critical"),
-            Some(SettingKey::PinnedInterruptExecution),
-            "a write that names the key by its earlier name sets the renamed key"
         );
     }
 

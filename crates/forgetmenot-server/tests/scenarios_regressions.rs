@@ -200,13 +200,13 @@ fn issue_11_a_write_is_not_delivered_back_to_its_writer() {
 /// The body `bench-power` starts with in the shrink scenario, written out here
 /// so the line that is removed is visible in the test rather than read back out
 /// of the store.
-const THREE_RULES: &str = "# Cut bench power before rewiring\n\n\
+const THREE_LINES: &str = "# Cut bench power before rewiring\n\n\
                            Switch the bench supply off at the wall.\n\
                            Confirm on the meter that the rail reads zero.\n\
                            Label the supply before leaving the bench.\n";
 
-/// The same body with the last rule taken out and nothing put in.
-const TWO_RULES: &str = "# Cut bench power before rewiring\n\n\
+/// The same body with the last line taken out and nothing put in.
+const TWO_LINES: &str = "# Cut bench power before rewiring\n\n\
                          Switch the bench supply off at the wall.\n\
                          Confirm on the meter that the rail reads zero.\n";
 
@@ -226,17 +226,17 @@ const TWO_RULES: &str = "# Cut bench power before rewiring\n\n\
 /// session was charged for.
 #[test]
 fn issue_14_a_memory_that_only_shrank_is_not_delivered_again() {
-    let world = World::new().store(store_with_three_rules()).build();
+    let world = World::new().store(store_with_three_lines()).build();
     let session = world.claude(ALPHA).session();
 
     session.start_in(QUIET).assert(|answer| {
         assert!(
             answer.delivers_full("bench-power"),
-            "the session is given all three rules to begin with"
+            "the session is given all three lines to begin with"
         );
     });
 
-    world.rewrite_memory("bench-power", TWO_RULES);
+    world.rewrite_memory("bench-power", TWO_LINES);
 
     session.prompt("carry on at the bench").assert(|answer| {
         assert!(
@@ -259,12 +259,12 @@ fn issue_14_a_memory_that_only_shrank_is_not_delivered_again() {
 }
 
 /// The example store with `bench-power` at a body whose lines the test names.
-fn store_with_three_rules() -> StoreBuilder {
+fn store_with_three_lines() -> StoreBuilder {
     Store::example().memory("bench-power", |memory| {
         memory
             .pinned()
             .scope("global")
             .description("Cut bench power at the wall before rewiring and confirm with the meter")
-            .body(THREE_RULES);
+            .body(THREE_LINES);
     })
 }

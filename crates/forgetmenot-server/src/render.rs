@@ -328,7 +328,7 @@ mod tests {
 
     /// A line of the pinned memory's body and nothing else in the store, so
     /// that "delivered in full" can be told from "named in an index line".
-    const RULE_BODY: &str = "Switch the bench supply off at the wall.";
+    const PINNED_BODY: &str = "Switch the bench supply off at the wall.";
 
     /// The description of the unpinned memory, which is the whole of what an
     /// index line says about it.
@@ -348,7 +348,7 @@ mod tests {
                 true,
                 "global",
                 "Cut bench power at the wall before rewiring",
-                &format!("# Cut bench power before rewiring\n\n{RULE_BODY}\n"),
+                &format!("# Cut bench power before rewiring\n\n{PINNED_BODY}\n"),
             ),
             memory_file(
                 "reading-list",
@@ -428,12 +428,12 @@ mod tests {
     }
 
     /// Detects a pinned memory delivered as a line to look up, which leaves
-    /// the model with a rule it has not read, and an unpinned memory delivered
-    /// whole, which spends the context the index exists to save. The heading of
-    /// a pinned memory names the id, because that is what the model passes
-    /// back to the tools.
+    /// the model without text it should have in full, and an unpinned memory
+    /// delivered whole, which spends the context the index exists to save. The
+    /// heading of a pinned memory names the id, because that is what the model
+    /// passes back to the tools.
     #[test]
-    fn a_pinned_memory_arrives_in_full_and_a_unpinned_memory_as_its_id_and_description() {
+    fn a_pinned_memory_arrives_in_full_and_an_unpinned_memory_as_its_id_and_description() {
         let (_store, catalog) = catalog_of(store_files());
 
         let text = text_of(
@@ -444,8 +444,8 @@ mod tests {
         );
 
         assert!(
-            text.contains("-- bench-power --") && text.contains(RULE_BODY),
-            "the rule must arrive in full under a heading naming its id, got {text:?}"
+            text.contains("-- bench-power --") && text.contains(PINNED_BODY),
+            "the pinned memory must arrive in full under a heading naming its id, got {text:?}"
         );
         assert!(
             text.contains(&format!("- reading-list: {BINDER}")),
@@ -457,12 +457,12 @@ mod tests {
         );
     }
 
-    /// Detects an answer whose parts are in an order the model reads the wrong
-    /// way round: what it must act on has to come before what it may look up,
-    /// and a withdrawal has to come after both, or a long answer cut to a
-    /// preview loses the rules rather than the references.
+    /// Detects an answer whose parts are in the wrong order: pinned memories
+    /// have to come before the index lines, and withdrawals have to come after
+    /// both, or a long answer cut to a preview drops pinned memories instead of
+    /// references.
     #[test]
-    fn the_rules_to_act_on_come_before_the_index_and_the_withdrawals_come_after_both() {
+    fn pinned_memories_come_before_the_index_and_withdrawals_come_after_both() {
         let (_store, catalog) = catalog_of(store_files());
         let needs = Needs {
             new: vec![MemoryId::new("bench-power"), MemoryId::new("reading-list")],
@@ -472,12 +472,14 @@ mod tests {
 
         let text = text_of(&catalog, &needs, &[], false);
 
-        let rule = text.find(RULE_BODY).expect("the rule is rendered");
+        let pinned = text
+            .find(PINNED_BODY)
+            .expect("the pinned memory is rendered");
         let index = text.find(BINDER).expect("the index line is rendered");
         let withdrawn = text.find("bench-vice").expect("the withdrawal is rendered");
         assert!(
-            rule < index && index < withdrawn,
-            "the order must be rule, index, withdrawal, got {text:?}"
+            pinned < index && index < withdrawn,
+            "the order must be pinned, index, withdrawal, got {text:?}"
         );
         assert!(
             text.contains(&format!(
@@ -550,31 +552,31 @@ mod tests {
     fn sections_are_printed_with_global_first_and_the_rest_in_scope_id_order() {
         let (_store, catalog) = catalog_of(vec![
             memory_file(
-                "global-rule",
+                "global-note",
                 true,
                 "global",
-                "A rule for every session",
-                "# Global\n\nThe global rule.\n",
+                "A note for every session",
+                "# Global\n\nThe global note.\n",
             ),
             memory_file(
-                "alpha-rule",
+                "alpha-note",
                 true,
                 "alpha-scope",
-                "A rule for alpha",
-                "# Alpha\n\nThe alpha rule.\n",
+                "A note for alpha",
+                "# Alpha\n\nThe alpha note.\n",
             ),
             memory_file(
-                "zeta-rule",
+                "zeta-note",
                 true,
                 "zeta-scope",
-                "A rule for zeta",
-                "# Zeta\n\nThe zeta rule.\n",
+                "A note for zeta",
+                "# Zeta\n\nThe zeta note.\n",
             ),
         ]);
 
         let rendered = render_of(
             &catalog,
-            &owed(&["alpha-rule", "global-rule", "zeta-rule"]),
+            &owed(&["alpha-note", "global-note", "zeta-note"]),
             &[],
             false,
         );
@@ -656,10 +658,10 @@ mod tests {
     /// whole of it is the notice and that memory.
     fn answer_of(body: &str, threshold: Option<u64>) -> Rendered {
         let store = TestStore::with(vec![memory_file(
-            "long-rule",
+            "long-note",
             true,
             "global",
-            "A rule long enough to test the answer notice",
+            "A note long enough to test the answer notice",
             body,
         )]);
         let catalog = store.catalog();
@@ -667,7 +669,7 @@ mod tests {
         let rendered = render(&Delivery {
             key: &key,
             catalog: &catalog,
-            needs: &owed(&["long-rule"]),
+            needs: &owed(&["long-note"]),
             activated: &[],
             announce_empty_scopes: false,
             session_start: false,

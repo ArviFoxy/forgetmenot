@@ -550,19 +550,19 @@ mod tests {
 
     /// The pinned memory's body, written out here rather than read back from
     /// the store, so the lines an edit takes out are visible in the test.
-    const THREE_RULES: &str = "# Cut bench power before rewiring\n\n\
+    const THREE_LINES: &str = "# Cut bench power before rewiring\n\n\
                                Switch the bench supply off at the wall.\n\
                                Confirm on the meter that the rail reads zero.\n\
                                Label the supply before leaving the bench.\n";
 
     /// The same body with the last line taken out and nothing put in.
-    const TWO_RULES: &str = "# Cut bench power before rewiring\n\n\
+    const TWO_LINES: &str = "# Cut bench power before rewiring\n\n\
                              Switch the bench supply off at the wall.\n\
                              Confirm on the meter that the rail reads zero.\n";
 
     /// The same body with the last line reworded, which leaves it the same
     /// number of lines and says something the context has not been given.
-    const THREE_RULES_REWORDED: &str = "# Cut bench power before rewiring\n\n\
+    const THREE_LINES_REWORDED: &str = "# Cut bench power before rewiring\n\n\
                                         Switch the bench supply off at the wall.\n\
                                         Confirm on the meter that the rail reads zero.\n\
                                         Leave the supply labelled for the next person.\n";
@@ -586,7 +586,7 @@ mod tests {
                 true,
                 "global",
                 "Cut bench power at the wall before rewiring",
-                THREE_RULES,
+                THREE_LINES,
             ),
             memory_file(
                 "reading-list",
@@ -823,14 +823,14 @@ mod tests {
         let catalog = store.catalog();
         let id = MemoryId::new("bench-power");
         let state = state_holding(&catalog, implicit(), &["bench-power"], Some(START));
-        let previous = PreviousTexts::from([(id.clone(), THREE_RULES.trim_end().to_string())]);
+        let previous = PreviousTexts::from([(id.clone(), THREE_LINES.trim_end().to_string())]);
 
         store.commit(vec![memory_file(
             "bench-power",
             true,
             "global",
             "Cut bench power at the wall before rewiring",
-            TWO_RULES,
+            TWO_LINES,
         )]);
         let shorter = compute_needs(&store.catalog(), &state, Some(START), &previous);
         assert_eq!(
@@ -849,7 +849,7 @@ mod tests {
             true,
             "global",
             "Cut bench power at the wall before rewiring",
-            THREE_RULES_REWORDED,
+            THREE_LINES_REWORDED,
         )]);
         let reworded = compute_needs(&store.catalog(), &state, Some(START), &previous);
         assert_eq!(
@@ -870,14 +870,14 @@ mod tests {
         let catalog = store.catalog();
         let id = MemoryId::new("bench-power");
         let state = state_holding(&catalog, implicit(), &["bench-power"], Some(START));
-        let previous = PreviousTexts::from([(id.clone(), THREE_RULES.trim_end().to_string())]);
+        let previous = PreviousTexts::from([(id.clone(), THREE_LINES.trim_end().to_string())]);
 
         store.commit(vec![memory_file(
             "bench-power",
             true,
             "global",
             "A description that was reworded while the body stayed",
-            THREE_RULES,
+            THREE_LINES,
         )]);
         let needs = compute_needs(&store.catalog(), &state, Some(START), &previous);
 
@@ -901,14 +901,14 @@ mod tests {
         let store = TestStore::with(store_files());
         let id = MemoryId::new("bench-power");
         let mut state = state_holding(&store.catalog(), implicit(), &["bench-power"], Some(START));
-        let previous = PreviousTexts::from([(id.clone(), THREE_RULES.trim_end().to_string())]);
+        let previous = PreviousTexts::from([(id.clone(), THREE_LINES.trim_end().to_string())]);
 
         store.commit(vec![memory_file(
             "bench-power",
             true,
             "global",
             "Cut bench power at the wall before rewiring",
-            TWO_RULES,
+            TWO_LINES,
         )]);
         let catalog = store.catalog();
         let needs = compute_needs(&catalog, &state, Some(START), &previous);
@@ -924,7 +924,7 @@ mod tests {
             true,
             "global",
             "Cut bench power at the wall before rewiring",
-            &format!("{TWO_RULES}Keep the meter on the bench.\n"),
+            &format!("{TWO_LINES}Keep the meter on the bench.\n"),
         )]);
         let grown = compute_needs(&store.catalog(), &state, Some(START), &PreviousTexts::new());
         assert_eq!(
@@ -967,23 +967,22 @@ mod tests {
         );
     }
 
-    /// Detects a call stopped for a memory the model may merely look up, and
-    /// one stopped by a reminder of a rule it already holds: the interrupt is
-    /// for a rule the context has not been given at this version, because the
-    /// model would otherwise act under a rule it has never read.
+    /// Detects a call stopped for an unpinned memory, and one stopped by a
+    /// reminder of a pinned memory the context already holds: the interrupt is
+    /// only for a pinned memory the context has not been given at this version.
     #[test]
     fn only_a_new_or_changed_pinned_memory_counts_as_a_pinned_arrival() {
         let (_store, catalog) = catalog_of(store_files());
-        let rule = MemoryId::new("bench-power");
-        let reference = MemoryId::new("reading-list");
+        let pinned = MemoryId::new("bench-power");
+        let unpinned = MemoryId::new("reading-list");
 
         for needs in [
             Needs {
-                new: vec![rule.clone()],
+                new: vec![pinned.clone()],
                 ..Needs::default()
             },
             Needs {
-                changed: vec![rule.clone()],
+                changed: vec![pinned.clone()],
                 ..Needs::default()
             },
         ] {
@@ -995,11 +994,11 @@ mod tests {
 
         for needs in [
             Needs {
-                new: vec![reference],
+                new: vec![unpinned],
                 ..Needs::default()
             },
             Needs {
-                stale: vec![rule],
+                stale: vec![pinned],
                 ..Needs::default()
             },
         ] {

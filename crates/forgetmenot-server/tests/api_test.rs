@@ -1836,14 +1836,14 @@ fn the_scopes_route_drops_an_id_only_a_context_names_and_keeps_a_deleted_scope_t
         "POST",
         "/api/memories",
         Some(&json!({
-            "id": "sandbox-rule",
+            "id": "sandbox-note",
             "description": "Nothing made in the sandbox outlives the session that made it",
             "pinned": true,
             "scope": "sandbox",
             "source": "user",
             "body": "# The sandbox is temporary\n\nNothing in it outlives the session.\n",
             "author": AUTHOR,
-            "commit_title": "record the sandbox rule",
+            "commit_title": "record the sandbox note",
         })),
     );
     assert_eq!(status, 200, "the memory must be created, got {answer}");
@@ -1867,11 +1867,11 @@ fn the_scopes_route_drops_an_id_only_a_context_names_and_keeps_a_deleted_scope_t
     // the context's active set and the log still names them.
     let (status, answer) = server.api(
         "DELETE",
-        "/api/memories/sandbox-rule",
+        "/api/memories/sandbox-note",
         Some(&json!({
-            "base_version": document(&server, "sandbox-rule")["version"],
+            "base_version": document(&server, "sandbox-note")["version"],
             "author": AUTHOR,
-            "commit_title": "the sandbox rule is written down elsewhere",
+            "commit_title": "the sandbox note is written down elsewhere",
         })),
     );
     assert_eq!(status, 200, "the memory must be deleted, got {answer}");

@@ -283,8 +283,8 @@ impl Catalog {
     /// The memories due in a context whose active scopes are `active`.
     ///
     /// Pinned memories come first because they are delivered in full and a
-    /// reader should meet them before the index lines; within a kind the order
-    /// is by id so that the rendered context is stable between events.
+    /// reader should meet them before the index lines; within each group the
+    /// order is by id so that the rendered context is stable between events.
     pub fn due(&self, active: &BTreeSet<ScopeId>) -> Vec<&MemoryEntry> {
         let mut due: Vec<&MemoryEntry> = self
             .memories

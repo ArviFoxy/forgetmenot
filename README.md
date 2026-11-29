@@ -112,7 +112,7 @@ Cut releases from `main` only, and only after `cargo test --workspace` is green.
 See [[rocketry-notes]].
 ```
 
-`pinned: true` marks a memory that is shown in full while its scope is active, and the key is left out otherwise. A file written by an earlier version carries a `kind` key instead; it is still read for one release, and the server rewrites such files, as one commit, the first time it opens the store. `scope` defaults to `global`; `source` records who wrote the memory, `user` or `assistant` by convention; any other value is kept. A file written when a memory could name several scopes carries a `scopes` list instead; it is read as the first entry of that list, reported by `forgetmenot check` when it names more than one, and written back as `scope` the next time anything writes the file. Any other key is preserved untouched, so an existing Claude Code memory directory becomes a valid store the moment it is a git repository.
+`pinned: true` marks a memory that is shown in full while its scope is active, and the key is left out otherwise. `scope` defaults to `global`; `source` records who wrote the memory, `user` or `assistant` by convention; any other value is kept. A file written when a memory could name several scopes carries a `scopes` list instead; it is read as the first entry of that list, reported by `forgetmenot check` when it names more than one, and written back as `scope` the next time anything writes the file. Any other key is preserved untouched, so an existing Claude Code memory directory becomes a valid store the moment it is a git repository.
 
 Every change to the store is a git commit. A write names the commit's title line in `commit_title`, one line of at most 72 characters, and may add the rest of the commit message in `commit_body`, any number of lines. The server adds its own `key: value` lines after the body, naming the file written and the author. A write carries the version of the file it was based on, and is refused if someone else changed the file in between.
 
@@ -277,7 +277,7 @@ The scenario library is `tests/scenario/`. A `World` is a running server on a st
 
 ```rust
 #[test]
-fn a_knowledge_arrival_holds_nothing() {
+fn an_unpinned_arrival_holds_nothing() {
     let world = World::new().store(Store::example()).build();
     let session = world.claude("alpha").session();
 

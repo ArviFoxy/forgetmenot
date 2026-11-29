@@ -43,11 +43,6 @@ impl TestStore {
             .expect("the store's files are committed");
     }
 
-    /// The repository itself, for a test of what is committed to it.
-    pub(crate) fn repository(&self) -> &GitRepo {
-        &self.repository
-    }
-
     /// The catalog of the store as it stands now.
     pub(crate) fn catalog(&self) -> Catalog {
         Catalog::load(&self.repository).expect("the catalog is built")

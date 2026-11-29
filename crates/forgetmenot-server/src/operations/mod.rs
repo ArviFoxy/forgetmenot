@@ -2541,7 +2541,7 @@ const SNIPPET_NOT_FOUND: &str =
 
 /// What a field write is refused for when it names no field.
 const NO_FIELDS_TO_SET: &str =
-    "no field was given: send at least one of description, kind, scope or source";
+    "no field was given: send at least one of description, pinned, scope, source or metadata";
 
 /// What a rename is refused for when it moves a memory to where it already is.
 const SAME_RENAME_TARGET: &str = "the memory already has this id, so there is nothing to move";

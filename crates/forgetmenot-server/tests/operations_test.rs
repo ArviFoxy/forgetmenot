@@ -725,11 +725,12 @@ fn creating_a_memory_at_an_id_that_is_taken_is_refused_with_the_document_that_is
 }
 
 /// Detects a create that does not record when the memory was made, and an index
-/// filter that ignores the scope or the kind it was given: a memory would then
-/// be listed under every scope, and the page that offers one scope's memories
-/// would offer the whole store.
+/// filter that ignores the scope or pinned flag it was given: a memory would
+/// then be listed under every scope, and the page that offers one scope's
+/// memories would offer the whole store.
 #[test]
-fn a_created_memory_is_stamped_and_the_index_filter_lists_it_only_under_its_own_scope_and_kind() {
+fn a_created_memory_is_stamped_and_the_index_filter_lists_it_only_under_its_own_scope_and_pinned_state()
+ {
     let server = TestServer::start(example_store_files(), |_| {});
     let state = server.state();
 

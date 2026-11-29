@@ -5,7 +5,7 @@
 //! server records as delivered is not always what the model could read; that a
 //! session picked up again is given everything afresh; that the assistant's own
 //! words are matched against triggers like anything else. The rules a single
-//! event shows (which form a kind is delivered in, when the notice is written,
+//! event shows (which form a memory is delivered in, when the notice is written,
 //! when a call is held) are tested where those events are.
 
 mod common;
@@ -152,7 +152,7 @@ const LONG_LINES: usize = 34;
 /// The ids of those memories, which sort after `bench-power`.
 fn long_ids() -> Vec<String> {
     (0..LONG_MEMORIES)
-        .map(|index| format!("long-rule-{index}"))
+        .map(|index| format!("long-note-{index}"))
         .collect()
 }
 
@@ -171,7 +171,7 @@ fn long_body(id: &str) -> String {
 }
 
 /// The example store with five long pinned memories in `global`.
-fn store_with_long_rules() -> scenario::StoreBuilder {
+fn store_with_long_memories() -> scenario::StoreBuilder {
     let mut store = Store::example();
     for id in long_ids() {
         let body = long_body(&id);
@@ -179,7 +179,7 @@ fn store_with_long_rules() -> scenario::StoreBuilder {
             memory
                 .pinned()
                 .scope("global")
-                .description("A long bench rule")
+                .description("A long bench note")
                 .body(&body);
         });
     }
@@ -189,7 +189,7 @@ fn store_with_long_rules() -> scenario::StoreBuilder {
 /// Detects a long answer whose first words are a memory rather than the notice:
 /// past 10 000 characters Claude Code saves the answer to a file and shows the
 /// model a preview cut at about 2 000, so anything but a notice at the very top
-/// leaves the model reading a fragment of a rule it does not know is a fragment.
+/// leaves the model reading a fragment of a memory it does not know is a fragment.
 ///
 /// Five memories of some three thousand characters each put the session start
 /// past that length, so the answer opens with the notice and Claude Code saves
@@ -207,7 +207,7 @@ fn store_with_long_rules() -> scenario::StoreBuilder {
 /// answer is, because the notice is the store's to ask for.
 #[test]
 fn a_long_answer_opens_with_the_notice_the_preview_keeps() {
-    let world = World::new().store(store_with_long_rules()).build();
+    let world = World::new().store(store_with_long_memories()).build();
     let session = world.claude(ALPHA).session();
 
     session.start_in(QUIET).assert(|answer| {
@@ -230,17 +230,17 @@ fn a_long_answer_opens_with_the_notice_the_preview_keeps() {
         .collect();
     assert!(
         !unreadable.is_empty(),
-        "the preview cannot hold every rule; this is the gap of issue 19 the notice covers"
+        "the preview cannot hold every memory; this is the gap of issue 19 the notice covers"
     );
     assert_eq!(
         session.delivered_count(),
         LONG_MEMORIES + 3,
-        "the server records all five long rules plus bench-power, reading-list and the notes \
+        "the server records all five long notes plus bench-power, reading-list and the notes \
          as delivered, whatever the model could read"
     );
 
     let quiet = World::new()
-        .store(store_with_long_rules())
+        .store(store_with_long_memories())
         .settings(|settings| {
             settings.answer_file_threshold(None);
         })

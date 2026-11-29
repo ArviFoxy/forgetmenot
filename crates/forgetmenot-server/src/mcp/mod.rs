@@ -49,8 +49,8 @@ use crate::store::branch::BranchName;
 use crate::store::validate::WriteMode;
 use crate::store::{MemoryId, ScopeId};
 use params::{
-    BranchCreateParams, BranchLandParams, BranchParams, LegacyKind, MemoryDeleteParams,
-    MemoryGetParams, MemoryIdParams, MemoryIndexParams, MemoryPutParams, MemoryRenameParams,
+    BranchCreateParams, BranchLandParams, BranchParams, MemoryDeleteParams, MemoryGetParams,
+    MemoryIdParams, MemoryIndexParams, MemoryPutParams, MemoryRenameParams,
     MemoryReplaceTextParams, MemorySetFieldsParams, ScopeActivationGetParams,
     ScopeActivationsParams, ScopeDeleteParams, ScopeGetParams, ScopePutParams,
     SessionInheritParams, SessionParams, SessionScopeOffParams, SessionScopeParams,
@@ -176,7 +176,7 @@ impl ToolServer {
         };
         let filter = MemoryFilter {
             scope: params.scope.map(ScopeId::new),
-            pinned: params.pinned.or(params.kind.map(LegacyKind::pinned)),
+            pinned: params.pinned,
         };
         json_text(&operations::memory_index(&catalog, &filter))
     }
@@ -295,10 +295,7 @@ impl ToolServer {
         };
         let request = MemoryWriteRequest {
             description: params.description,
-            pinned: params
-                .pinned
-                .or(params.kind.map(LegacyKind::pinned))
-                .unwrap_or(false),
+            pinned: params.pinned.unwrap_or(false),
             scope: ScopeId::new(params.scope),
             source: params.source.into(),
             metadata: params.metadata,
@@ -424,7 +421,7 @@ impl ToolServer {
         };
         let request = SetFieldsRequest {
             description: params.description,
-            pinned: params.pinned.or(params.kind.map(LegacyKind::pinned)),
+            pinned: params.pinned,
             scope: params.scope.map(ScopeId::new),
             source: params.source.map(Into::into),
             metadata: params.metadata,

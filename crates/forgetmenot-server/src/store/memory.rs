@@ -35,15 +35,8 @@ pub const DEFAULT_SOURCE: &str = "assistant";
 /// setting it twice from two places. `scopes` is here because the reader still
 /// takes a memory's scope from it: a write that put it back inside `metadata`
 /// would leave a file carrying two spellings of the same field.
-pub const OWNED_METADATA_KEYS: [&str; 7] = [
-    "pinned",
-    LEGACY_KIND_KEY,
-    "scope",
-    "scopes",
-    "source",
-    "created",
-    "author",
-];
+pub const OWNED_METADATA_KEYS: [&str; 6] =
+    ["pinned", "scope", "scopes", "source", "created", "author"];
 
 /// The scope of a memory whose file names none.
 static DEFAULT_SCOPE: LazyLock<ScopeId> = LazyLock::new(ScopeId::global);
@@ -52,16 +45,6 @@ static DEFAULT_SCOPE: LazyLock<ScopeId> = LazyLock::new(ScopeId::global);
 /// could be retired by a flag instead of being deleted. It means nothing now:
 /// it is dropped when a file is read, and never written.
 const LEGACY_ARCHIVED_KEY: &str = "archived";
-
-/// The `metadata` key earlier versions of this server wrote in place of
-/// `pinned`, with one of two words as its value. Read for one release so that a
-/// file in that shape is still delivered the way it was, and never written:
-/// [`MemoryDocument::parse`] turns it into `pinned`, and the migration at
-/// start-up ([`crate::store::migrate`]) rewrites every file that carries it.
-pub const LEGACY_KIND_KEY: &str = "kind";
-
-/// The value of [`LEGACY_KIND_KEY`] that meant what `pinned: true` means.
-pub const LEGACY_KIND_PINNED: &str = "critical";
 
 /// Whether a `pinned` flag is off, which is the value a file does not carry.
 fn is_not_pinned(pinned: &bool) -> bool {
@@ -105,11 +88,6 @@ pub struct MemoryMetadata {
     /// when the flag is on, so a file that never carried it does not gain it.
     #[serde(default, skip_serializing_if = "is_not_pinned")]
     pub pinned: bool,
-    /// The value earlier versions of this server wrote under
-    /// [`LEGACY_KIND_KEY`]. Read so that a file in that shape keeps its
-    /// delivery, and never written.
-    #[serde(default, skip_serializing, rename = "kind")]
-    pub legacy_kind: Option<String>,
     /// The one scope this memory is delivered in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<ScopeId>,
@@ -307,9 +285,6 @@ impl MemoryDocument {
         {
             frontmatter.metadata.scope = Some(first.clone());
         }
-        if frontmatter.metadata.legacy_kind.as_deref() == Some(LEGACY_KIND_PINNED) {
-            frontmatter.metadata.pinned = true;
-        }
         Ok(Self {
             id,
             frontmatter,
@@ -349,12 +324,6 @@ impl MemoryDocument {
     /// Whether the memory is shown in full while its scope is active.
     pub fn pinned(&self) -> bool {
         self.frontmatter.metadata.pinned
-    }
-
-    /// Whether the file carries the key earlier versions wrote in place of
-    /// `pinned`, which the migration at start-up rewrites.
-    pub fn has_legacy_kind(&self) -> bool {
-        self.frontmatter.metadata.legacy_kind.is_some()
     }
 
     /// The text this memory puts in an agent's context: the whole body for a
@@ -647,40 +616,13 @@ mod tests {
 
     /// Detects a write that adds the keys the defaults stand for: an existing
     /// Claude Code memory directory must survive being used as a store without
-    /// every file gaining `kind`, `scope` and `source` lines.
+    /// every file gaining `pinned`, `scope` and `source` lines.
     #[test]
     fn a_file_in_claudes_plain_format_round_trips_byte_for_byte() {
         let rendered = parse(CLAUDE_PLAIN).render().expect("the memory renders");
         assert_eq!(
             rendered, CLAUDE_PLAIN,
             "the file changed when it was written back"
-        );
-    }
-
-    /// Detects a file from an earlier version read as not pinned, or written
-    /// back with the earlier key: until the store is migrated its memories must
-    /// be delivered as they were, and a write must leave the new key alone.
-    #[test]
-    fn the_earlier_kind_key_is_read_as_the_pinned_flag_and_never_written() {
-        let earlier = |kind: &str| {
-            parse(&format!(
-                "---\nname: widget-release\ndescription: d\nmetadata:\n  kind: {kind}\n---\nBody.\n"
-            ))
-        };
-        let shown_in_full = earlier(LEGACY_KIND_PINNED);
-        assert!(shown_in_full.pinned() && shown_in_full.has_legacy_kind());
-        let rendered = shown_in_full.render().expect("the memory renders");
-        assert!(
-            rendered.contains("  pinned: true\n") && !rendered.contains("kind:"),
-            "the file is written with the new key alone:\n{rendered}"
-        );
-
-        let shown_as_a_line = earlier("knowledge");
-        assert!(!shown_as_a_line.pinned() && shown_as_a_line.has_legacy_kind());
-        let rendered = shown_as_a_line.render().expect("the memory renders");
-        assert!(
-            !rendered.contains("pinned") && !rendered.contains("kind:"),
-            "a memory that is not pinned carries neither key:\n{rendered}"
         );
     }
 

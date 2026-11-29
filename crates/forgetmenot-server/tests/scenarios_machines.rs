@@ -27,8 +27,8 @@ const NEUTRAL_DIRECTORY: &str = "/home/dev/notes";
 /// in it. The word is in no memory of the example store, so nothing else can
 /// turn the scope on.
 const LAB: &str = "lab";
-const LAB_RULE: &str = "lab-rule";
-const LAB_RULE_BODY: &str = "# The lab supply is shared\n\n\
+const LAB_NOTE: &str = "lab-note";
+const LAB_NOTE_BODY: &str = "# The lab supply is shared\n\n\
      The lab bench supply feeds two benches, so it is switched at the wall and \
      never at the bench.\n";
 
@@ -42,7 +42,7 @@ const BETA_ONLY_BODY: &str = "# Where the captures live on this machine\n\n\
 /// Detects a machine qualifier that is dropped once the trigger is matched
 /// against a text rather than a directory: the qualifier would compile, the
 /// scope would fire everywhere, and a session on another machine would be given
-/// a rule written for a room it is not in.
+/// a memory written for a room it is not in.
 ///
 /// The trigger is on every field, so the qualifier has to survive the path that
 /// matches a user's message, not only the one that matches a shell directory
@@ -58,12 +58,12 @@ fn a_machine_qualified_trigger_activates_its_scope_on_that_machine_only() {
                 .scope(LAB, |scope| {
                     scope.trigger_on_machine(Field::Any, r"\blab\b", ALPHA);
                 })
-                .memory(LAB_RULE, |memory| {
+                .memory(LAB_NOTE, |memory| {
                     memory
                         .pinned()
                         .scope(LAB)
                         .description("The lab bench supply is switched at the wall")
-                        .body(LAB_RULE_BODY);
+                        .body(LAB_NOTE_BODY);
                 }),
         )
         .build();
@@ -75,13 +75,13 @@ fn a_machine_qualified_trigger_activates_its_scope_on_that_machine_only() {
 
     on_alpha.prompt("we are in the lab today").assert(|answer| {
         assert!(
-            answer.delivers_full(LAB_RULE),
+            answer.delivers_full(LAB_NOTE),
             "the trigger is qualified for this machine, so the scope comes on here"
         );
     });
     on_beta.prompt("we are in the lab today").assert(|answer| {
         assert!(
-            !answer.delivers_full(LAB_RULE),
+            !answer.delivers_full(LAB_NOTE),
             "the same words on another machine name a different place"
         );
     });

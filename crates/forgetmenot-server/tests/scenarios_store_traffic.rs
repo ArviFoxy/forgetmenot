@@ -248,7 +248,7 @@ fn a_session_scope_list_call_changes_nothing_and_answers_the_scopes() {
 /// own, and how many lines each one has. Five of this size put the session
 /// start past the 10 000 characters Claude Code shows in full, so the answer is
 /// saved to a file.
-const LONG_RULES: usize = 5;
+const LONG_MEMORIES: usize = 5;
 const LONG_LINES: usize = 34;
 
 /// The example store with five long pinned memories in `global`, each naming a
@@ -257,10 +257,10 @@ const LONG_LINES: usize = 34;
 /// `rocketry`'s trigger has no field, so it fires on any text: the bodies name
 /// a rocket and the session start lists `rocketry` itself among the scopes on
 /// offer, which is what makes the answer, read back, able to turn it on.
-fn store_with_long_rocket_rules() -> scenario::StoreBuilder {
+fn store_with_long_rocket_memories() -> scenario::StoreBuilder {
     let mut store = Store::example();
-    for index in 0..LONG_RULES {
-        let id = format!("long-rule-{index}");
+    for index in 0..LONG_MEMORIES {
+        let id = format!("long-note-{index}");
         let body: String = (0..LONG_LINES)
             .map(|line| {
                 format!(
@@ -274,7 +274,7 @@ fn store_with_long_rocket_rules() -> scenario::StoreBuilder {
             memory
                 .pinned()
                 .scope("global")
-                .description("A long launch rule")
+                .description("A long launch note")
                 .body(&body);
         });
     }
@@ -308,7 +308,7 @@ fn without_the_marker(text: &str) -> String {
 /// Same class as issue 17.
 ///
 /// `rocketry`'s trigger has no field, so it fires on any text, and the bodies of
-/// the five long rules name a rocket. The store's threshold is set below the
+/// the five long memories name a rocket. The store's threshold is set below the
 /// answer's length as well, so the answer opens with the notice that sends the
 /// model to the file.
 ///
@@ -319,7 +319,7 @@ fn without_the_marker(text: &str) -> String {
 #[test]
 fn the_persisted_answer_read_back_through_the_read_tool_activates_nothing() {
     let world = World::new()
-        .store(store_with_long_rocket_rules())
+        .store(store_with_long_rocket_memories())
         .settings(|settings| {
             settings.answer_file_threshold(Some(400));
         })

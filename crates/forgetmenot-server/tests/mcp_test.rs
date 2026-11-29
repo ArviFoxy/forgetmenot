@@ -221,7 +221,7 @@ fn the_server_says_which_families_it_has_and_where_the_session_key_comes_from() 
 }
 
 /// Detects a `memory_put` whose parameters do not reach the write: a body, a
-/// kind and a message sent by the model would be answered as done and the store
+/// pinned flag and a message sent by the model would be answered as done and the store
 /// would hold something else. Detects an author taken from anywhere but the
 /// calling session as well, which makes "which session wrote this memory"
 /// unanswerable, and an answer without the commit and the version, which are
@@ -288,76 +288,24 @@ fn a_memory_written_through_mcp_is_authored_by_the_calling_session_and_answers_w
     );
 }
 
-/// Detects a session from before the change, which still holds the earlier tool
-/// schema and sends `kind`, being refused or writing the wrong flag; and the
-/// earlier field offered to a new session, which would keep the two words in
-/// front of every model. `pinned` is in the schema of each tool that sets it and
-/// `kind` is in none.
+/// Detects a tool schema that offers the removed `kind` field or drops the
+/// `pinned` flag from one of the memory tools that accept it.
 #[test]
-fn the_earlier_kind_field_is_still_taken_and_is_in_no_schema() {
+fn memory_tool_schemas_offer_pinned_and_no_tool_offers_kind() {
     let server = TestServer::start(example_store_files(), |_| {});
     let session = server.mcp();
-    let session_key = "alpha/session-1";
-
-    for (id, kind, pinned) in [
-        ("shown-in-full", "critical", true),
-        ("shown-as-a-line", "knowledge", false),
-    ] {
-        let written = session.call(
-            "memory_put",
-            json!({
-                "session_key": session_key,
-                "id": id,
-                "description": format!("about {id}"),
-                "kind": kind,
-                "scope": "global",
-                "source": "assistant",
-                "body": "text\n",
-                "commit_title": format!("write {id}")
-            }),
-        );
-        assert_ne!(
-            written.is_error,
-            Some(true),
-            "a write that carries the earlier field must be taken, got {}",
-            tool_text(&written)
-        );
-        let document = tool_json(&session.call("memory_get", json!({ "id": id })));
-        assert_eq!(
-            document["pinned"],
-            json!(pinned),
-            "kind {kind} must be read as pinned {pinned}, got {document}"
-        );
-        assert!(
-            document.get("kind").is_none(),
-            "an answer carries the flag alone, got {document}"
-        );
-    }
-
-    let unpinned = session.call(
-        "memory_set_fields",
-        json!({
-            "session_key": session_key,
-            "id": "shown-in-full",
-            "kind": "knowledge",
-            "commit_title": "unpin with the earlier field"
-        }),
-    );
-    assert_ne!(unpinned.is_error, Some(true), "{}", tool_text(&unpinned));
-    let document = tool_json(&session.call("memory_get", json!({ "id": "shown-in-full" })));
-    assert_eq!(document["pinned"], json!(false), "got {document}");
 
     for tool in session.tools() {
         let schema = serde_json::to_string(&tool.input_schema).expect("a schema serialises");
         assert!(
-            !schema.contains("\"kind\"") && !schema.contains("critical"),
-            "{} must not offer the earlier field, got {schema}",
+            !schema.contains("\"kind\""),
+            "{} must not offer `kind`, got {schema}",
             tool.name
         );
         if ["memory_put", "memory_set_fields", "memory_index"].contains(&tool.name.as_ref()) {
             assert!(
                 schema.contains("\"pinned\""),
-                "{} must offer the pinned flag, got {schema}",
+                "{} must offer `pinned`, got {schema}",
                 tool.name
             );
         }
@@ -453,7 +401,7 @@ const NEW_SCOPE_PATH: &str = "scopes/lathe.yaml";
 /// A line of the memory written into the new scope, in no other memory of the
 /// store and in no description, so that "the new scope delivered its memory" can
 /// be told apart from "something the example store already had arrived".
-const LATHE_RULE: &str = "The chuck key never stays in the chuck";
+const LATHE_NOTE: &str = "The chuck key never stays in the chuck";
 
 /// The scope ids `scope_index` reports.
 fn indexed_scopes(session: &common::McpSession<'_>) -> BTreeSet<String> {
@@ -528,7 +476,7 @@ fn a_scope_created_through_mcp_fires_at_the_next_matching_prompt_and_delivers_it
             "pinned": true,
             "scope": NEW_SCOPE,
             "source": "assistant",
-            "body": format!("# Chuck key\n\n{LATHE_RULE}.\n"),
+            "body": format!("# Chuck key\n\n{LATHE_NOTE}.\n"),
             "commit_title": "record what happens to the chuck key",
         }),
     );
@@ -558,7 +506,7 @@ fn a_scope_created_through_mcp_fires_at_the_next_matching_prompt_and_delivers_it
     assert_eq!(status, 200, "the prompt must be answered, got {answer}");
     let delivered = common::additional_context(&answer).unwrap_or_default();
     assert!(
-        delivered.contains(LATHE_RULE),
+        delivered.contains(LATHE_NOTE),
         "the prompt matched the new scope's trigger, so its memory must be delivered, got \
          {delivered:?}"
     );

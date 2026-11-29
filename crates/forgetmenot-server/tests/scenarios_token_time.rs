@@ -38,8 +38,8 @@ const PASSING: &str = "passing";
 
 /// The pinned memory in [`PASSING`], and a line of its body, so that a test
 /// can ask whether the body arrived without repeating the whole of it.
-const PASSING_RULE: &str = "passing-rule";
-const PASSING_RULE_BODY: &str = "# Label a passing measurement\n\n\
+const PASSING_NOTE: &str = "passing-note";
+const PASSING_NOTE_BODY: &str = "# Label a passing measurement\n\n\
      A measurement taken while the bench is still settling is labelled as such \
      in the log.\n";
 
@@ -68,12 +68,12 @@ fn forgetting_store() -> StoreBuilder {
                 .trigger(Field::UserMessage, r"\bpassing\b")
                 .forget_after(THRESHOLD);
         })
-        .memory(PASSING_RULE, |memory| {
+        .memory(PASSING_NOTE, |memory| {
             memory
                 .pinned()
                 .scope(PASSING)
                 .description("A measurement taken while the bench settles is labelled as such")
-                .body(PASSING_RULE_BODY);
+                .body(PASSING_NOTE_BODY);
         })
 }
 
@@ -162,7 +162,7 @@ fn a_scope_is_forgotten_after_its_tokens_and_its_memory_withdrawn() {
         .prompt("a passing remark about the rail")
         .assert(|answer| {
             assert!(
-                answer.delivers_full(PASSING_RULE),
+                answer.delivers_full(PASSING_NOTE),
                 "the prompt fires the trigger, so the scope's rule is due at this event"
             );
         });
@@ -182,7 +182,7 @@ fn a_scope_is_forgotten_after_its_tokens_and_its_memory_withdrawn() {
     session.at_tokens(START + THRESHOLD);
     session.prompt("what is next").assert(|answer| {
         assert_eq!(
-            answer.retraction_reason(PASSING_RULE),
+            answer.retraction_reason(PASSING_NOTE),
             Some("no longer in an active scope"),
             "the scope turned itself off, so the session is told to stop working under its rule"
         );
@@ -219,7 +219,7 @@ fn a_re_fire_restarts_the_count() {
     session.at_tokens(START);
     session
         .prompt("a passing remark about the rail")
-        .assert(|answer| assert!(answer.delivers_full(PASSING_RULE)));
+        .assert(|answer| assert!(answer.delivers_full(PASSING_NOTE)));
 
     session.at_tokens(START + 800);
     session
@@ -229,7 +229,7 @@ fn a_re_fire_restarts_the_count() {
     session.at_tokens(START + THRESHOLD);
     session.prompt("what is next").assert(|answer| {
         assert!(
-            !answer.retracts(PASSING_RULE),
+            !answer.retracts(PASSING_NOTE),
             "the count runs from the second fire, which is 200 tokens back"
         );
     });
@@ -242,7 +242,7 @@ fn a_re_fire_restarts_the_count() {
     session.at_tokens(START + 800 + THRESHOLD);
     session.prompt("and now").assert(|answer| {
         assert!(
-            answer.retracts(PASSING_RULE),
+            answer.retracts(PASSING_NOTE),
             "1 000 tokens on from the second fire, the scope turns itself off"
         );
     });
@@ -274,7 +274,7 @@ fn a_scope_turned_on_by_mcp_counts_from_the_last_events_tokens() {
         .expect_ok()
         .assert_post(|answer| {
             assert!(
-                answer.delivers_full(PASSING_RULE),
+                answer.delivers_full(PASSING_NOTE),
                 "the scope is on from the call, so its rule is due at the next event"
             );
         });
@@ -282,7 +282,7 @@ fn a_scope_turned_on_by_mcp_counts_from_the_last_events_tokens() {
     session.at_tokens(START + THRESHOLD - 1);
     session.tool("Bash", bash("cargo build")).assert(|answer| {
         assert!(
-            !answer.retracts(PASSING_RULE),
+            !answer.retracts(PASSING_NOTE),
             "999 tokens past the event the call was counted from, the scope is still on"
         );
     });
@@ -290,7 +290,7 @@ fn a_scope_turned_on_by_mcp_counts_from_the_last_events_tokens() {
     session.at_tokens(START + THRESHOLD);
     session.tool("Bash", bash("cargo build")).assert(|answer| {
         assert!(
-            answer.retracts(PASSING_RULE),
+            answer.retracts(PASSING_NOTE),
             "the threshold past that size, the scope turns itself off"
         );
     });
@@ -325,19 +325,19 @@ fn a_subagent_counts_a_forgetting_scope_from_its_own_first_event() {
     parent.at_tokens(START);
     parent
         .prompt("a passing remark about the rail")
-        .assert(|answer| assert!(answer.delivers_full(PASSING_RULE)));
+        .assert(|answer| assert!(answer.delivers_full(PASSING_NOTE)));
 
     parent.at_tokens(START + 900);
     let child = parent.subagent("general-purpose", "Survey the bench wiring");
     assert!(
-        child.start_answer().delivers_full(PASSING_RULE),
+        child.start_answer().delivers_full(PASSING_NOTE),
         "the child copied the parent's scopes, so the rule is due at its start"
     );
 
     child.at_tokens(START);
     child.prompt("start with the rail").assert(|answer| {
         assert!(
-            !answer.retracts(PASSING_RULE),
+            !answer.retracts(PASSING_NOTE),
             "the child's first own event is where its count starts, not where it ends"
         );
     });
@@ -345,7 +345,7 @@ fn a_subagent_counts_a_forgetting_scope_from_its_own_first_event() {
     child.at_tokens(START + THRESHOLD - 1);
     child.prompt("carry on").assert(|answer| {
         assert!(
-            !answer.retracts(PASSING_RULE),
+            !answer.retracts(PASSING_NOTE),
             "999 tokens past the child's own first event, the scope is still on for it"
         );
     });
@@ -353,7 +353,7 @@ fn a_subagent_counts_a_forgetting_scope_from_its_own_first_event() {
     child.at_tokens(START + THRESHOLD);
     child.prompt("and the rail again").assert(|answer| {
         assert!(
-            answer.retracts(PASSING_RULE),
+            answer.retracts(PASSING_NOTE),
             "the threshold past the child's own first event, the scope goes off for it"
         );
     });
@@ -361,14 +361,14 @@ fn a_subagent_counts_a_forgetting_scope_from_its_own_first_event() {
     parent.at_tokens(START + THRESHOLD - 1);
     parent.prompt("what did it find").assert(|answer| {
         assert!(
-            !answer.retracts(PASSING_RULE),
+            !answer.retracts(PASSING_NOTE),
             "the child's events are not the parent's, and the parent is 999 past its own trigger"
         );
     });
     parent.at_tokens(START + THRESHOLD);
     parent.prompt("and now").assert(|answer| {
         assert!(
-            answer.retracts(PASSING_RULE),
+            answer.retracts(PASSING_NOTE),
             "the parent goes off at the threshold past its own trigger, not the child's"
         );
     });

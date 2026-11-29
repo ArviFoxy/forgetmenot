@@ -282,7 +282,7 @@ fn an_exempt_tool_is_never_held_but_still_gets_the_text() {
     );
 }
 
-/// Detects a hold triggered by any arrival rather than by a pinned one: a
+/// Detects a hold triggered by any arrival rather than by a pinned one: an
 /// unpinned memory is a line the model may look up, and stopping the work for
 /// one would hold a call at every scope a tool input happens to name.
 ///
@@ -291,7 +291,7 @@ fn an_exempt_tool_is_never_held_but_still_gets_the_text() {
 /// is not pinned, so an index line is all that is owed, and the call goes ahead
 /// carrying it.
 #[test]
-fn a_unpinned_arrival_holds_nothing() {
+fn an_unpinned_arrival_holds_nothing() {
     let world = World::new().store(Store::example()).build();
     let session = world.claude(ALPHA).session();
 
